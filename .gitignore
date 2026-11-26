@@ -7,6 +7,10 @@ airjack2.py
 *.pcapng
 test_*.py
 capture.hc22000
+captures/
+wordlists/*.txt
+wordlists/*.download
+wordlists/*.partial
 venv/
 __pycache__/
 *.pyc

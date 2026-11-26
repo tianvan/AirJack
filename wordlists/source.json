@@ -1,0 +1,12 @@
+{
+  "repository": "danielmiessler/SecLists",
+  "repository_stars_at_download": 74926,
+  "source_commit": "fcde9140df969b1e4d7bb056122646dace4ed4cc",
+  "source_url": "https://raw.githubusercontent.com/danielmiessler/SecLists/fcde9140df969b1e4d7bb056122646dace4ed4cc/Passwords/Leaked-Databases/rockyou.txt.tar.gz",
+  "source_git_blob_sha1": "501462b6143ee48a92b8824a4ffae17716581117",
+  "original_lines": 14344391,
+  "wpa_candidates": 9609471,
+  "size_bytes": 104401920,
+  "sha256": "68379b1404203721cddd72df5471c5f424228caf3400792e0735e6ba62a42a63",
+  "filter": "Keep candidates with 8 through 63 bytes, preserving source order"
+}

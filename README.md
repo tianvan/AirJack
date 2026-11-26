@@ -128,19 +128,33 @@ Tool Paths:
   --zizzania-path PATH  Path to zizzania executable
 
 Capture Backend:
-  --capture-tool {airsnare,zizzania}
-                        Select capture backend (default: auto, prefers zizzania if available)
+  --capture-tool {airsnare,zizzania,tcpdump}
+                        Select capture backend (batch passive default: tcpdump)
 
 Network Selection:
   -i INTERFACE, --interface INTERFACE
                         Network interface to use
   -n INDEX, --network-index INDEX
                         Select network by index (skips interactive selection)
+  --batch [BSSID ...]    Listen to same-channel APs together, strongest groups first
+  --exclude-ssid SSID    Exclude an SSID and its 5G suffix variants
+                        Batch default excludes HUAWEI_WLAN
+  --output-dir DIR      Directory for batch runs (default: captures)
+  --rounds COUNT        Maximum rounds, with a fresh scan before each round
+                        0 repeats until the time limit (default: 0)
+  --run-hours HOURS     Scan/capture time limit in hours (default: 24)
+                        Queued offline guessing finishes after capture ends
 
 Capture Options:
   -d, --deauth          Enable deauthentication (default: disabled)
   --capture-file FILE   Output capture file (default: capture.pcap)
   --hashcat-file FILE   Output hashcat file (default: capture.hc22000)
+  --capture-timeout SECONDS
+                        Maximum capture time per channel group (default: 600 seconds)
+  --handshake-grace SECONDS
+                        After partial success, switch after this interval
+                        without another completed AP, within the capture timeout
+  --capture-only        Save captures without running password guessing
 
 Cracking Options:
   -m MODE, --mode MODE  Attack mode: 1=Dictionary, 2=Brute-force, 3=Manual
@@ -188,6 +202,60 @@ verbose = false
 ```
 
 ## Examples
+
+### Batch Capture and Concurrent Offline Dictionary Guessing
+
+```bash
+./venv/bin/python3 airjack.py --batch
+```
+
+Batch mode rescans before every round and groups selected APs by band and channel across 2.4 GHz and 5 GHz. APs on the same channel are captured together. Channel groups are visited in order of their strongest pending AP's RSSI, and APs within each group are processed in descending RSSI. It retains both bands even when their APs share an SSID or use corresponding 5G names. It excludes `HUAWEI_WLAN` and common `_5G`, `-5G`, `5G`, and `5GHz` suffix variants. Exclusion matching uses the SSID with a terminal 5G suffix removed. Open, enterprise, and WPA3-only networks are skipped because this WPA personal dictionary workflow cannot test their passwords.
+
+Scanning and capture repeat for 24 hours by default. `--rounds 0` sets no limit on the number of rounds, and `--run-hours 24` sets the capture time budget. Set `--rounds COUNT` to stop after a fixed number of rounds or `--run-hours HOURS` to change the time budget. The first limit reached ends scanning and capture, then queued offline guessing finishes. Each round discovers new APs, updates channel and signal information, and retries targets still missing usable hashes. APs with verified hashes are skipped in later rounds. Empty or very fast rounds wait until at least 10 seconds have passed before starting the next scan. `summary.json` records completed rounds and the stop reason.
+
+For each channel group, AirJack captures for up to 600 seconds, bounded by the remaining total time budget. Batch passive mode automatically uses the system's tcpdump when a backend or backend path has not been configured. Its `-U` option flushes each packet to disk, and its filter collects target beacons, probe responses, association/reassociation requests with possible PMKIDs, and EAPOL frames including padded QoS frames. Console progress prints approximately every 10 seconds with elapsed time, remaining time, capture size, and verified target counts. AirJack checks newly written capture data with hcxpcapngtool and ends listening when every target has usable hashes. With `--handshake-grace`, partial completion starts an additional waiting interval that resets when another AP is completed, bounded by the capture timeout. It saves each round's shared capture and converter report under `channels/round-NNNN/`, splits raw packets into each AP's capture file, and writes separate hash files. For padded radiotap captures, conversion uses a temporary copy with MAC alignment padding removed. Original capture files, frame data, timestamps, and FCS values are preserved. Passive capture requires a client connection or reconnection during the capture window.
+
+As soon as hcxpcapngtool verifies usable hashes for an AP, AirJack saves that AP's hash file and queues offline guessing. One Hashcat task runs in the background while listening continues on the current channel or moves to the next. APs ready in the same update are queued in descending RSSI order, and each AP is queued once. Console logs show queuing, task start, completion, and Hashcat status updates every 10 seconds. A failed capture or guessing task allows other APs to continue.
+
+Batch dictionary mode enables idle numeric fallback by default. An AP whose dictionary is exhausted without a recovered password enters a lower-priority queue of fixed 8-, 9-, and 10-digit searches, including leading zeroes. All ready shorter searches precede longer ones. Same-length APs rotate every 300 seconds when another eligible AP is waiting. A newly queued dictionary requests a Hashcat checkpoint; AirJack waits for the old process to exit before running dictionaries, then resumes the saved numeric position. `--no-bruteforce-fallback` disables this behavior; `--bruteforce-fallback` enables it explicitly when resuming a run that had disabled it. `--fallback-min-digits`, `--fallback-max-digits`, and `--fallback-slice` customize the range and rotation. Fallback ends at the current `--run-hours` deadline; pending dictionaries still finish afterward. The time estimates from dictionary speed are approximate: at 227.8 kH/s, one AP's 8/9/10-digit ranges take about 7 minutes, 1.2 hours, and 12.2 hours before startup and checkpoint overhead.
+
+`--resume [DIR]` continues saved capture and offline work in the same directory. With no DIR, it selects the latest valid run under the project's `captures/` directory, or under an explicit `--output-dir`. The selected directory is printed and locked against concurrent runs. Resume rescans current channels, skips recapturing existing usable hashes, and preserves completed dictionary and numeric stages. Each start or resume receives a fresh `--run-hours` window (default 24 hours); stopped time does not consume this window. `--rounds` limits this invocation's scans while on-disk round numbers keep increasing. An older directory without saved scope defaults to its recorded BSSIDs; explicitly combine `--resume --batch` to discover new APs under the current filters.
+
+Ctrl+C, terminal hangup, and SIGTERM request a checkpoint and save `state.json`, its last valid backup, and `summary.json`. Critical logs also go to `run.log`. Forced termination or power loss resumes from the last on-disk checkpoint and may repeat a tail of the search. A missing saved checkpoint is reported rather than silently skipping work. Changed wordlist/input/tool fingerprints invalidate affected unfinished restore positions; completed numeric stages remain valid when only the dictionary changes. Hashcat 8 resumes with explicit task arguments plus `--restore-position`; `--restore` alone only prints a command. Cleanup preserves inputs needed by unfinished searches.
+
+Executable paths come from local configuration, tool discovery, or explicit command-line options. Resume data supplies task state and artifact paths. Copied run directories rebase saved artifacts into the current run, and cleanup checks that each resolved path belongs to that run. Lock files must be regular files with a single link, and symbolic links are rejected before opening.
+
+The main program runs as the current user. It authenticates with `sudo` once before scanning and renews the terminal's cached credentials every 30 seconds until reconnection and cleanup finish. Batch mode automatically reconnects to the original Wi-Fi and uses separate directories for each run and BSSID. Each run saves `summary.json`, captured files, a hashcat potfile, and `recovered.txt` when a password is recovered. Ordinary sudo credential caching must be enabled for renewal to work.
+
+The downloaded default dictionary is `wordlists/wpa-dictionary.txt`, containing 11,310,310 unique candidates with lengths from 8 through 63 bytes (121,778,612 bytes on disk). In priority order, it merges all nine wordlists from [conwnet/wpa-dictionary](https://github.com/conwnet/wpa-dictionary/tree/a7c1344b6726b484fc5f851d9847f3395f4ad075), all three [SecLists/WiFi-WPA wordlists](https://github.com/danielmiessler/SecLists/tree/01bd31a91d11025e37c776b01edfe61c58dba784/Passwords/WiFi-WPA), and the WPA-length-filtered [SecLists RockYou list](https://github.com/danielmiessler/SecLists/blob/fcde9140df969b1e4d7bb056122646dace4ed4cc/Passwords/Leaked-Databases/rockyou.txt.tar.gz). Duplicates across all sources are retained only at their first occurrence, preserving candidate bytes, case, spaces, and source order. Pinned source commits, per-file counts, unique additions, and checksums are recorded in `wordlists/wpa-dictionary-source.json`. The original conwnet and filtered RockYou inputs remain available locally as `wordlists/conwnet-wpa.txt` and `wordlists/rockyou-wpa.txt`.
+
+The conwnet candidates include numeric, pinyin, keyboard, English, and date patterns. The repository has Chinese documentation but no published mainland-China sample hit-rate comparison; the combined list's larger size does not guarantee a match.
+
+```bash
+# Repeat passive capture for 24 hours, with 120 seconds per channel and a 30-second partial-completion wait
+./venv/bin/python3 airjack.py --batch --capture-tool tcpdump --capture-timeout 120 --handshake-grace 30
+
+# Run at most three rounds within a 12-hour capture budget
+./venv/bin/python3 airjack.py --batch --rounds 3 --run-hours 12
+
+# Choose a different dictionary or capture duration
+./venv/bin/python3 airjack.py --batch -w /path/to/wordlist.txt --capture-timeout 120
+
+# Select specific BSSIDs while applying the same signal and SSID filters
+./venv/bin/python3 airjack.py --batch AA:BB:CC:DD:EE:01 AA:BB:CC:DD:EE:02
+
+# Preview the workflow using the current virtual environment
+./venv/bin/python3 airjack.py --batch --dry-run
+
+# Resume the latest run, discover current APs, and enable dictionary-first numeric fallback
+./venv/bin/python3 airjack.py --resume --batch -m 1 --bruteforce-fallback --capture-tool tcpdump
+
+# Resume an exact directory and keep its saved target scope
+./venv/bin/python3 airjack.py --resume captures/<run-directory>
+
+# Capture and use only the dictionary, without numeric fallback
+./venv/bin/python3 airjack.py --batch --no-bruteforce-fallback
+```
 
 ### Dictionary Attack on Specific Network
 

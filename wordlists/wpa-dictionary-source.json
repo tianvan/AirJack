@@ -1,0 +1,169 @@
+{
+  "schema_version": 2,
+  "dictionary_file": "wpa-dictionary.txt",
+  "created_at": "2026-11-27T01:12:54+08:00",
+  "sources_in_priority_order": [
+    {
+      "name": "conwnet full WPA dictionary",
+      "repository": "conwnet/wpa-dictionary",
+      "repository_url": "https://github.com/conwnet/wpa-dictionary",
+      "repository_stars_at_download": 3928,
+      "source_commit": "a7c1344b6726b484fc5f851d9847f3395f4ad075",
+      "files_in_priority_order": [
+        {
+          "path": "common.txt",
+          "sha": "4cad4036b4817bb8b2e2569b17d4521e6f399ad3",
+          "size": 27145,
+          "original_lines": 2493,
+          "wpa_lines": 2493,
+          "unique_added": 2493
+        },
+        {
+          "path": "other-0.txt",
+          "sha": "a0f39fa3db991bc14fcfd79405c8d7a00807cbcc",
+          "size": 25611,
+          "original_lines": 2188,
+          "wpa_lines": 2147,
+          "unique_added": 2089
+        },
+        {
+          "path": "other-1.txt",
+          "sha": "ccb528f5f960468920f6f1f3422574a149229d0f",
+          "size": 2157124,
+          "original_lines": 168068,
+          "wpa_lines": 168068,
+          "unique_added": 167762
+        },
+        {
+          "path": "other-2.txt",
+          "sha": "0a63b69e8e620e0d949d1fe757e1477f6811d45f",
+          "size": 160808,
+          "original_lines": 14387,
+          "wpa_lines": 13256,
+          "unique_added": 11636
+        },
+        {
+          "path": "birthday.txt",
+          "sha": "61b55a4427f58628d528abd4420e1ba845d1cfef",
+          "size": 5913848,
+          "original_lines": 539314,
+          "wpa_lines": 539313,
+          "unique_added": 502118
+        },
+        {
+          "path": "english.txt",
+          "sha": "ed6402f0f96569e0c003f53902fed8b8cb9f53c4",
+          "size": 6341105,
+          "original_lines": 672046,
+          "wpa_lines": 488132,
+          "unique_added": 476582
+        },
+        {
+          "path": "birthday_ddmmyyyy.txt",
+          "sha": "d22cedc4826f9c425fd628b0e9ac90627d7986bb",
+          "size": 240462,
+          "original_lines": 26718,
+          "wpa_lines": 26718,
+          "unique_added": 4543
+        },
+        {
+          "path": "birthday_Uddmmyyyy.txt",
+          "sha": "6e649ee1861ba7d3b62d09242b6c3a9a7cc1a977",
+          "size": 6946680,
+          "original_lines": 694668,
+          "wpa_lines": 694668,
+          "unique_added": 694621
+        },
+        {
+          "path": "birthday_lddmmyyyy.txt",
+          "sha": "6e649ee1861ba7d3b62d09242b6c3a9a7cc1a977",
+          "size": 6946680,
+          "original_lines": 694668,
+          "wpa_lines": 694668,
+          "unique_added": 0
+        }
+      ],
+      "wpa_candidates": 1861844,
+      "size_bytes": 18903889,
+      "sha256": "1e9592511ab2f469b712b6c778454d92bbf927831ccdd7f21f9aa8bb21efffed",
+      "filter": "Keep candidates with 8 through 63 bytes, remove duplicates, preserve source priority",
+      "regional_evidence": "Wi-Fi-specific repository with Chinese documentation and numeric, pinyin and date candidates. No published mainland-China sample hit-rate comparison.",
+      "source_archive_url": "https://codeload.github.com/conwnet/wpa-dictionary/tar.gz/a7c1344b6726b484fc5f851d9847f3395f4ad075",
+      "all_repository_wordlists": true,
+      "local_file": "conwnet-wpa.txt",
+      "input_lines": 1861844,
+      "unique_added": 1861844
+    },
+    {
+      "name": "SecLists WiFi-WPA",
+      "repository": "danielmiessler/SecLists",
+      "repository_url": "https://github.com/danielmiessler/SecLists",
+      "source_commit": "01bd31a91d11025e37c776b01edfe61c58dba784",
+      "source_directory": "Passwords/WiFi-WPA",
+      "source_url": "https://github.com/danielmiessler/SecLists/tree/01bd31a91d11025e37c776b01edfe61c58dba784/Passwords/WiFi-WPA",
+      "all_directory_wordlists": true,
+      "files_in_priority_order": [
+        {
+          "path": "Passwords/WiFi-WPA/probable-v2-wpa-top62.txt",
+          "source_git_blob_sha1": "03ba4a8a47e9711586809a7539a460ca88d8b345",
+          "local_file": "probable-v2-wpa-top62.txt",
+          "input_lines": 62,
+          "wpa_lines": 62,
+          "rejected_lines": 0,
+          "unique_added": 0,
+          "size_bytes": 573,
+          "sha256": "c5088caa6798a77ca6d37f407a89da7fa843bdc8a54f6c585ce853b3deba6baf"
+        },
+        {
+          "path": "Passwords/WiFi-WPA/probable-v2-wpa-top447.txt",
+          "source_git_blob_sha1": "64f5fbf661ac9fa434df89a4687fae704cef1538",
+          "local_file": "probable-v2-wpa-top447.txt",
+          "input_lines": 447,
+          "wpa_lines": 447,
+          "rejected_lines": 0,
+          "unique_added": 0,
+          "size_bytes": 4148,
+          "sha256": "1be4e215c15d200c04e080c3dd2a7a8c893c5bfe5d400049d669619eac765f2d"
+        },
+        {
+          "path": "Passwords/WiFi-WPA/probable-v2-wpa-top4800.txt",
+          "source_git_blob_sha1": "c2e8ab82c1c680ff1ed489c6ea846fdf58aea824",
+          "local_file": "probable-v2-wpa-top4800.txt",
+          "input_lines": 4800,
+          "wpa_lines": 4800,
+          "rejected_lines": 0,
+          "unique_added": 3,
+          "size_bytes": 45276,
+          "sha256": "5dc33214cad9a11eb926de00f5ded20b1a5fc12ba3332319e054713265a35c51"
+        }
+      ],
+      "input_lines": 5309,
+      "unique_added": 3
+    },
+    {
+      "name": "SecLists RockYou-WPA",
+      "repository": "danielmiessler/SecLists",
+      "repository_stars_at_download": 74926,
+      "source_commit": "fcde9140df969b1e4d7bb056122646dace4ed4cc",
+      "source_url": "https://raw.githubusercontent.com/danielmiessler/SecLists/fcde9140df969b1e4d7bb056122646dace4ed4cc/Passwords/Leaked-Databases/rockyou.txt.tar.gz",
+      "source_git_blob_sha1": "501462b6143ee48a92b8824a4ffae17716581117",
+      "original_lines": 14344391,
+      "wpa_candidates": 9609471,
+      "size_bytes": 104401920,
+      "sha256": "68379b1404203721cddd72df5471c5f424228caf3400792e0735e6ba62a42a63",
+      "filter": "Keep candidates with 8 through 63 bytes, preserving source order",
+      "local_file": "rockyou-wpa.txt",
+      "local_source_metadata": "source.json",
+      "input_lines": 9609471,
+      "unique_added": 9448463
+    }
+  ],
+  "input_candidates": 11476624,
+  "duplicate_candidates_removed": 166314,
+  "wpa_candidates": 11310310,
+  "size_bytes": 121778612,
+  "sha256": "0276f7d2d68e95a9ee6f42e5ecf755587df8e5280e9a61b029bf9d1358b440d4",
+  "filter": "Keep candidates with 8 through 63 bytes; deduplicate byte-for-byte and preserve first occurrence, case and spaces.",
+  "line_endings": "Existing normalized conwnet and RockYou candidates are preserved byte-for-byte. Raw WiFi-WPA CRLF terminators, if present, become LF.",
+  "regional_evidence": "Wi-Fi-specific repository with Chinese documentation and numeric, pinyin and date candidates. No published mainland-China sample hit-rate comparison."
+}
