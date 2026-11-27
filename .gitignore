@@ -11,6 +11,8 @@ captures/
 wordlists/*.txt
 wordlists/*.download
 wordlists/*.partial
+wordlists/generated/
+.superpowers/
 venv/
 __pycache__/
 *.pyc

@@ -278,6 +278,170 @@ class SchedulerTests(unittest.TestCase):
         self.assertIn('checkpoint', result['offline']['fallback']['8']['error'].lower())
 
 
+class ProfileSchedulerTests(unittest.TestCase):
+    setUp = SchedulerTests.setUp
+    result = SchedulerTests.result
+    finish = SchedulerTests.finish
+    def profile_stages(self, result):
+        from candidate_profiles import CandidateStage
+        return [CandidateStage(key, ordinal, key, ('-a', '0', str(self.wordlist)),
+                               (self.wordlist,), 1, skip)
+                for key, ordinal, skip in (
+                    ('dictionary', 1, ''), ('quick', 4, ''), ('digits8', 5, ''), ('expanded', 6, ''),
+                    ('digits9', 7, ''), ('factory', 8, 'No verified factory format'),
+                    ('phone', 9, ''), ('structured10', 10, ''))]
+
+    def profile_scheduler(self, execute, **kwargs):
+        self.assertTrue(hasattr(offline_jobs, 'ProfileScheduler'), 'Profile scheduler is missing')
+        return offline_jobs.ProfileScheduler(
+            self.results, execute, self.profile_stages, profile_id='fixture-cn-v1',
+            tool_fingerprint='fixture-hashcat-8', deadline=kwargs.pop('deadline', time.monotonic() + 5),
+            logger=logging.getLogger('profile-test'), **kwargs)
+
+    def test_profile_all_defaults_precede_extensions_and_factory_skips(self):
+        first, second = self.result('01'), self.result('02')
+        calls = []
+        def execute(task, *args):
+            calls.append((task.result['bssid'], task.stage.ordinal, task.stage.group))
+            return offline_jobs.TaskOutcome('exhausted', 1)
+        scheduler = self.profile_scheduler(execute)
+        scheduler.submit(first)
+        scheduler.submit(second)
+        scheduler.start()
+        self.finish(scheduler)
+        self.assertEqual([ordinal for _, ordinal, _ in calls], [1, 1, 4, 4, 5, 5, 6, 6, 7, 7, 9, 9, 10, 10])
+        self.assertTrue(all(r['guess_status'] == r['fallback_status'] == 'exhausted' for r in self.results))
+        self.assertEqual(first['offline']['stages']['factory']['status'], 'skipped')
+
+    def test_profile_new_default_preempts_extension_then_resumes(self):
+        first = self.result('01')
+        started = threading.Event()
+        calls = []
+        def execute(task, preempt, rotate):
+            calls.append((task.result['bssid'][-2:], task.stage.ordinal, task.resume))
+            if task.result is first and task.stage.ordinal == 7 and not task.resume:
+                started.set()
+                self.assertTrue(preempt.wait(2), 'New default work did not preempt extension')
+                Path(task.restore_file).write_text('position-17')
+                return offline_jobs.TaskOutcome('paused', 3, checkpoint=True)
+            if task.resume:
+                self.assertEqual(Path(task.restore_file).read_text(), 'position-17')
+            return offline_jobs.TaskOutcome('exhausted', 1)
+        scheduler = self.profile_scheduler(execute)
+        scheduler.submit(first)
+        scheduler.start()
+        self.assertTrue(started.wait(2))
+        second = self.result('02')
+        scheduler.submit(second)
+        self.finish(scheduler)
+        resumed_index = calls.index(('01', 7, True))
+        self.assertTrue(all(('02', phase, False) in calls[:resumed_index] for phase in (1, 4, 5, 6)))
+
+    def test_profile_legacy_progress_restarts_once_and_keeps_capture_inputs(self):
+        result = self.result('01')
+        capture = Path(result['hashcat_file']).with_suffix('.pcap')
+        capture.write_bytes(b'precious original capture')
+        old_restore = capture.parent / 'fallback-10.restore'
+        old_restore.write_bytes(b'old numeric position')
+        result['offline'] = {'dictionary': {'status': 'exhausted'}, 'fallback': {
+            '10': {'status': 'waiting', 'restore_file': str(old_restore), 'checkpoint_saved': True}}}
+        calls = []
+        def execute(task, *args):
+            calls.append((task.stage.ordinal, task.resume))
+            return offline_jobs.TaskOutcome('exhausted', 1)
+        scheduler = self.profile_scheduler(execute)
+        scheduler.submit(result)
+        scheduler.start()
+        self.finish(scheduler)
+        self.assertEqual(calls[0], (1, False))
+        self.assertFalse(any(resume for _, resume in calls))
+        self.assertEqual(capture.read_bytes(), b'precious original capture')
+        self.assertEqual(old_restore.read_bytes(), b'old numeric position')
+        calls.clear()
+        resumed = self.profile_scheduler(execute)
+        resumed.submit(result)
+        resumed.start()
+        self.finish(resumed)
+        self.assertEqual(calls, [])
+
+    def test_profile_budget_finishes_defaults_but_never_starts_extensions(self):
+        result = self.result('01')
+        phases = []
+        def execute(task, *args):
+            phases.append(task.stage.ordinal)
+            return offline_jobs.TaskOutcome('exhausted', 1)
+        scheduler = self.profile_scheduler(execute, deadline=time.monotonic() - 1)
+        scheduler.submit(result)
+        scheduler.start()
+        self.finish(scheduler)
+        self.assertEqual(phases, [1, 4, 5, 6])
+        self.assertEqual(result['fallback_status'], 'budget_ended')
+
+    def test_profile_default_checkpoint_resumes_before_extensions_and_missing_file_fails(self):
+        result = self.result('01')
+        stop = threading.Event()
+        def execute(task, *args):
+            if task.stage.ordinal == 4:
+                Path(task.restore_file).write_bytes(b'new-profile-position')
+                stop.set()
+                return offline_jobs.TaskOutcome('interrupted', 3, checkpoint=True)
+            return offline_jobs.TaskOutcome('exhausted', 1)
+        first = self.profile_scheduler(execute, stop_event=stop)
+        first.submit(result)
+        first.start()
+        self.finish(first)
+        checkpoint = Path(result['offline']['stages']['quick']['restore_file'])
+        calls = []
+        again = self.profile_scheduler(lambda task, *args: (
+            calls.append((task.stage.ordinal, task.resume)), offline_jobs.TaskOutcome('interrupted', 3, True))[1],
+            stop_event=threading.Event())
+        again.submit(result)
+        selected = again._choose()
+        self.assertEqual((selected.stage.ordinal, selected.resume), (4, True))
+        checkpoint.unlink()
+        broken = self.profile_scheduler(lambda task, *args: calls.append(task))
+        broken.submit(result)
+        self.assertIsNone(broken._choose())
+        self.assertEqual(result['guess_status'], 'failed')
+
+    def test_profile_restore_paths_are_confined_on_state_load(self):
+        result = self.result('01')
+        result['offline'] = {'profile': 'fixture-cn-v1', 'stages': {'quick': {
+            'status': 'waiting', 'restore_file': str(self.root.parent / 'outside.restore')}}}
+        offline_jobs.atomic_json(self.root / 'state.json', {
+            'schema_version': 1, 'run_directory': str(self.root), 'results': self.results,
+            'config': {}, 'progress': {}})
+        with self.assertRaises(ValueError):
+            offline_jobs.load_run_state(self.root)
+
+    def test_profile_disabling_extensions_preserves_their_resume_position(self):
+        self.assertIn('extended', inspect.signature(offline_jobs.ProfileScheduler).parameters)
+        result = self.result('01')
+        stop = threading.Event()
+        def execute(task, *args):
+            if task.stage.ordinal == 7:
+                Path(task.restore_file).write_text('saved-extension-position')
+                stop.set()
+                return offline_jobs.TaskOutcome('interrupted', 3, checkpoint=True)
+            return offline_jobs.TaskOutcome('exhausted', 1)
+        initial = self.profile_scheduler(execute, stop_event=stop)
+        initial.submit(result)
+        initial.start()
+        self.finish(initial)
+        calls = []
+        disabled = self.profile_scheduler(lambda task, *args: calls.append(task), extended=False)
+        disabled.submit(result)
+        disabled.start()
+        self.finish(disabled)
+        self.assertEqual(calls, [])
+        self.assertEqual(result['fallback_status'], 'disabled')
+        resumed = self.profile_scheduler(execute)
+        resumed.submit(result)
+        task = resumed._choose()
+        self.assertEqual((task.stage.ordinal, task.resume), (7, True))
+        self.assertEqual(Path(task.restore_file).read_text(), 'saved-extension-position')
+
+
 class CheckpointRunnerTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(hasattr(offline_jobs, 'CheckpointRunner'), 'Checkpoint runner is missing')

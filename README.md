@@ -163,6 +163,18 @@ Cracking Options:
   -p PATTERN, --pattern PATTERN
                         Pattern for brute-force attack
   -o, --optimize        Enable hashcat optimization
+  --candidate-profile {cn,legacy}
+                        Batch dictionary stages (default: cn)
+  --extended-wordlists / --no-extended-wordlists
+                        Enable/disable cn stages 7-10 (default: enabled)
+  --candidate-year YEAR
+                        Last date-generation year; saved on resume
+  --factory-profile BSSID=FORMAT
+                        Explicit verified factory format for one AP
+  --reset-offline-progress
+                        Restart cn stages once, keeping captures and recovered results
+  --fallback-slice SECONDS
+                        Rotation interval for equal-priority tasks (default: 300)
   --hashcat-virtmulti COUNT
                         Virtual OpenCL instances per GPU (default: 1)
                         Values above 1 select OpenCL and preserve restore positions
@@ -220,11 +232,28 @@ For each channel group, AirJack captures for up to 600 seconds, bounded by the r
 
 As soon as hcxpcapngtool verifies usable hashes for an AP, AirJack saves that AP's hash file and queues offline guessing. One Hashcat task runs in the background while listening continues on the current channel or moves to the next. APs ready in the same update are queued in descending RSSI order, and each AP is queued once. Console logs show queuing, task start, completion, and Hashcat status updates every 10 seconds. A failed capture or guessing task allows other APs to continue.
 
-Batch dictionary mode enables idle numeric fallback by default. An AP whose dictionary is exhausted without a recovered password enters a lower-priority queue of fixed 8-, 9-, and 10-digit searches, including leading zeroes. All ready shorter searches precede longer ones. Same-length APs rotate every 300 seconds when another eligible AP is waiting. A newly queued dictionary requests a Hashcat checkpoint; AirJack waits for the old process to exit before running dictionaries, then resumes the saved numeric position. `--no-bruteforce-fallback` disables this behavior; `--bruteforce-fallback` enables it explicitly when resuming a run that had disabled it. `--fallback-min-digits`, `--fallback-max-digits`, and `--fallback-slice` customize the range and rotation. Fallback ends at the current `--run-hours` deadline; pending dictionaries still finish afterward. The time estimates from dictionary speed are approximate: at 227.8 kH/s, one AP's 8/9/10-digit ranges take about 7 minutes, 1.2 hours, and 12.2 hours before startup and checkpoint overhead.
+Batch dictionary mode defaults to `--candidate-profile cn`. Each AP completes default stages 1–6 before running extended stages 7–10 in order:
 
-`--resume [DIR]` continues saved capture and offline work in the same directory. With no DIR, it selects the latest valid run under the project's `captures/` directory, or under an explicit `--output-dir`. The selected directory is printed and locked against concurrent runs. Resume rescans current channels, skips recapturing existing usable hashes, and preserves completed dictionary and numeric stages. Each start or resume receives a fresh `--run-hours` window (default 24 hours); stopped time does not consume this window. `--rounds` limits this invocation's scans while on-disk round numbers keep increasing. An older directory without saved scope defaults to its recorded BSSIDs; explicitly combine `--resume --batch` to discover new APs under the current filters.
+| Group | Stage | Candidates |
+| --- | --- | --- |
+| Default | 1–3 | Common WPA lists, all conwnet lists, then remaining RockYou-WPA; one ordered merged dictionary |
+| Default | 4 | Bounded pinyin/initials combinations with common numeric fragments, years, case and symbols |
+| Default | 5 | All 8-digit numbers, including leading zeroes |
+| Default | 6 | Bounded numeric and valid-date prefixes/suffixes for pinyin seeds |
+| Extended | 7 | All 9-digit numbers, including leading zeroes |
+| Extended | 8 | An explicitly configured factory format for this AP; skipped when unconfigured |
+| Extended | 9 | Versioned mainland-China mobile-number format, 5,216,000,000 candidates |
+| Extended | 10 | Valid eight-digit dates plus two digits, five-digit blocks repeated twice, and bounded numeric-fragment combinations |
 
-Ctrl+C, terminal hangup, and SIGTERM request a checkpoint and save `state.json`, its last valid backup, and `summary.json`. Critical logs also go to `run.log`. Forced termination or power loss resumes from the last on-disk checkpoint and may repeat a tail of the search. A missing saved checkpoint is reported rather than silently skipping work. Changed wordlist/input/tool fingerprints invalidate affected unfinished restore positions; completed numeric stages remain valid when only the dictionary changes. Hashcat 8 resumes with explicit task arguments plus `--restore-position`; `--restore` alone only prints a command. Cleanup preserves inputs needed by unfinished searches.
+Stage 10 has 4,788,262 candidate attempts for year 2026, rather than a full 10-digit search. The curated pinyin resource is not a trained frequency model. Quick combinations are capped at 10 million and expanded combinations at 100 million attempts; final candidates must meet WPA length limits. Inputs are cached by content in `wordlists/generated/`; source bytes, case and spaces are retained. Candidate dates cover 1900 through `--candidate-year`, which defaults to the current year for a new run and remains fixed on resume. Counts are upper bounds and may include duplicates or rejected lengths.
+
+Ready tasks are selected by stage priority. New default work requests a checkpoint before taking over from an extension or a lower-priority default. Equal-priority tasks rotate after `--fallback-slice` seconds (default 300) when another eligible AP is waiting; this timer applies to each task execution, including the parts of a larger stage. Only one Hashcat process runs at a time. The capture and extension budget is `--run-hours`; queued defaults finish after that deadline. `--no-extended-wordlists` disables extensions without deleting their checkpoints; `--extended-wordlists` enables them again. The previous `--no-bruteforce-fallback` and `--bruteforce-fallback` names remain aliases. `--candidate-profile legacy` explicitly retains the old numeric fallback; `--fallback-min-digits` and `--fallback-max-digits` apply only to that profile.
+
+Factory formats require `--factory-profile BSSID=FORMAT`; supported values are `digits8`, `hex8-lower`, `hex8-upper`, `lower4-digits4` and `digits4-lower4`. Configure one only when the target's actual format has been verified. AirJack does not infer a format from an SSID or OUI. `digits8` is skipped because stage 5 already covers it; all other supported formats contain fewer than five billion candidates each.
+
+`--resume [DIR]` continues saved capture and offline work in the same directory. With no DIR, it selects the latest valid run under the project's `captures/` directory, or under an explicit `--output-dir`. The selected directory is printed and locked against concurrent runs. Resume rescans current channels and skips recapturing existing usable hashes. **On the first migration to the cn profile, old offline computation records are archived and all new stages start fresh; captures, hashes and recovered results are retained.** Subsequent resumes keep the new stage completion records and checkpoints. `--reset-offline-progress` explicitly repeats that reset for one invocation and is not saved in configuration; leave it out of routine commands. Each start or resume receives a fresh `--run-hours` window (default 24 hours); stopped time does not consume this window. `--rounds` limits this invocation's scans while on-disk round numbers keep increasing. An older directory without saved scope defaults to its recorded BSSIDs; explicitly combine `--resume --batch` to discover new APs under the current filters.
+
+Ctrl+C, terminal hangup, and SIGTERM request a checkpoint and save `state.json`, its last valid backup, and `summary.json`. Critical logs also go to `run.log`. Forced termination or power loss resumes from the last on-disk checkpoint and may repeat a tail of the search. A missing saved checkpoint is reported rather than silently skipping work. Changed stage inputs invalidate the affected stage; a changed tool binary invalidates unfinished restore positions. Unaffected completed stages are retained. Hashcat 8 resumes with explicit task arguments plus `--restore-position`; `--restore` alone only prints a command. Cleanup preserves inputs needed by unfinished searches, including temporarily disabled extensions.
 
 If Hashcat takes longer than 30 seconds to stop at a requested checkpoint, AirJack stops its child process. When that controlled stop leaves a saved restore file, the task remains resumable instead of being marked failed. Logs and task state distinguish reusing an existing checkpoint from saving a new one; work after the last saved position may repeat.
 
@@ -236,7 +265,7 @@ If Hashcat takes longer than 30 seconds to stop at a requested checkpoint, AirJa
 | 2 | 253.5 kH/s | +10.7% |
 | 4 | 248.2 kH/s | +8.4% |
 
-Two instances were fastest among these measurements; benchmark speed is not a guarantee of sustained task speed. At 253.5 kH/s, one complete 10-digit range takes about 11 hours per AP before startup and checkpoint overhead. Default fallback covers 8–10 digits, not the full mixed-character password space. This Hashcat build exposes only pure kernels for mode 22000 and ignores `-w`/`--workload-profile`, so neither `-O` nor `-w 4` supplies a measured improvement here. Its Metal-only benchmark failed to compile an include despite the header existing on disk; OpenCL was verified with known-password PMKID and EAPOL inputs. Metal and OpenCL device listings refer to the same physical GPU on this machine.
+Two instances were fastest among these measurements; benchmark speed is not a guarantee of sustained task speed. At 253.5 kH/s, the cn profile's 2026 structured 10-digit set represents about 19 seconds of pure calculation per AP, while a full 10-digit range would take about 11 hours; startup and checkpoint overhead are additional. The cn profile omits that full range. This Hashcat build exposes only pure kernels for mode 22000 and ignores `-w`/`--workload-profile`, so neither `-O` nor `-w 4` supplies a measured improvement here. Its Metal-only benchmark failed to compile an include despite the header existing on disk; OpenCL was verified with known-password PMKID and EAPOL inputs. Metal and OpenCL device listings refer to the same physical GPU on this machine.
 
 Executable paths come from local configuration, tool discovery, or explicit command-line options. Resume data supplies task state and artifact paths. Copied run directories rebase saved artifacts into the current run, and cleanup checks that each resolved path belongs to that run. Lock files must be regular files with a single link, and symbolic links are rejected before opening.
 
@@ -262,17 +291,17 @@ The conwnet candidates include numeric, pinyin, keyboard, English, and date patt
 # Preview the workflow using the current virtual environment
 ./venv/bin/python3 airjack.py --batch --dry-run
 
-# Resume the latest run, discover current APs, and enable dictionary-first numeric fallback
-./venv/bin/python3 airjack.py --resume --batch -m 1 --bruteforce-fallback --capture-tool tcpdump
+# Resume the latest run, discover current APs, and enable ordered default/extended stages
+./venv/bin/python3 airjack.py --resume --batch -m 1 --candidate-profile cn --extended-wordlists --capture-tool tcpdump
 
 # Resume with the measured two-instance OpenCL setting and a fresh 24-hour window
-./venv/bin/python3 airjack.py --resume --batch -m 1 --bruteforce-fallback --capture-tool tcpdump --hashcat-virtmulti 2 --run-hours 24 --rounds 0
+./venv/bin/python3 airjack.py --resume --batch -m 1 --candidate-profile cn --extended-wordlists --capture-tool tcpdump --hashcat-virtmulti 2 --run-hours 24 --rounds 0
 
 # Resume an exact directory and keep its saved target scope
 ./venv/bin/python3 airjack.py --resume captures/<run-directory>
 
-# Capture and use only the dictionary, without numeric fallback
-./venv/bin/python3 airjack.py --batch --no-bruteforce-fallback
+# Capture and run only default stages 1-6, preserving any existing extended checkpoints
+./venv/bin/python3 airjack.py --batch --no-extended-wordlists
 ```
 
 ### Dictionary Attack on Specific Network

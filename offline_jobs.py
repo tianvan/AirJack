@@ -127,7 +127,8 @@ def _bind_artifact_paths(document, directory):
             if result.get(name):
                 result[name] = bind(result[name], marker)
         offline = result.get('offline', {})
-        records = [offline.get('dictionary', {})] + list(offline.get('fallback', {}).values())
+        records = ([offline.get('dictionary', {})] + list(offline.get('fallback', {}).values())
+                   + list(offline.get('stages', {}).values()))
         for record in records:
             if record.get('restore_file'):
                 record['restore_file'] = bind(record['restore_file'], marker)
@@ -241,9 +242,12 @@ class OfflineTask:
     restore_file: str
     digits: object = None
     resume: bool = False
+    stage: object = None
 
     @property
     def key(self):
+        if self.stage is not None:
+            return self.stage.key
         return 'fallback-' + str(self.digits) if self.kind == 'fallback' else 'dictionary'
 
 
@@ -756,6 +760,241 @@ class OfflineScheduler(threading.Thread):
                         task.result['offline']['dictionary']['status'] = 'recovered'
                     if outcome.status == 'exhausted':
                         self.log.info('Numeric stage exhausted for %s: %d digits', task.result['bssid'], task.digits)
+                self.active = None
+                self.snapshot()
+                self.condition.notify_all()
+
+
+class ProfileScheduler(OfflineScheduler):
+    """Ordered per-AP stages with default-group priority over extended work."""
+    TERMINAL = ('exhausted', 'skipped', 'recovered')
+
+    def __init__(self, results, execute, stages_for_result, profile_id, deadline=None,
+                 stop_event=None, lock=None, snapshot=None, logger=None,
+                 tool_fingerprint='', reset_progress=False, extended=True):
+        threading.Thread.__init__(self, name='airjack-profile-guessing')
+        if not re.fullmatch(r'[a-z0-9-]+', profile_id):
+            raise ValueError('Invalid candidate profile identifier')
+        self.results, self.execute = results, execute
+        self.stages_for_result, self.profile_id = stages_for_result, profile_id
+        self.deadline = deadline
+        self.stop_event = stop_event or threading.Event()
+        self.condition = threading.Condition(lock or threading.RLock())
+        self.snapshot = snapshot or (lambda: None)
+        self.log = logger or logging.getLogger('airjack')
+        self.tool_fingerprint, self.reset_progress = tool_fingerprint, reset_progress
+        self.extended = extended
+        self.preempt = threading.Event()
+        self.producer_finished = False
+        self.active = None
+        self.error = None
+        self.submitted = set()
+        self.definitions = {}
+        self.order = max([0] + [record.get('order', 0) for result in results
+                               for record in result.get('offline', {}).get('stages', {}).values()])
+
+    def submit(self, result):
+        with self.condition:
+            bssid = result['bssid']
+            if bssid in self.submitted:
+                return
+            definitions = self.stages_for_result(result)
+            self.definitions[bssid] = definitions
+            old = result.get('offline', {})
+            same_profile = old.get('profile') == self.profile_id and not self.reset_progress
+            folder = Path(result['hashcat_file']).parent
+            hash_sha = file_fingerprint(result['hashcat_file'])
+            same_hash = old.get('hash_sha256') == hash_sha
+            same_tool = old.get('tool_fingerprint') == self.tool_fingerprint
+            if old and not same_profile:
+                atomic_json(folder / f'offline-progress-before-{time.time_ns()}.json', old, backup=False)
+                self.log.info('Restarting offline progress for %s with %s; capture inputs retained', bssid, self.profile_id)
+            records = {}
+            previous = old.get('stages', {}) if same_profile and same_hash else {}
+            for stage in definitions:
+                saved = dict(previous.get(stage.id, {}))
+                path = confined_artifact_path(folder, folder / f'{self.profile_id}-{stage.id}.restore')
+                # Snapshot paths are validated on load; all new execution paths
+                # are reconstructed locally from the profile's fixed stage IDs.
+                matches = saved.get('fingerprint') == stage.fingerprint
+                completed = saved.get('status') in self.TERMINAL
+                if not matches or (not same_tool and not completed):
+                    self._archive(path)
+                    saved = {'status': 'waiting', 'order': self._next_order(), 'checkpoint_saved': False}
+                elif not completed:
+                    saved['status'] = 'waiting'
+                saved.update(restore_file=path, fingerprint=stage.fingerprint,
+                             group=stage.group, ordinal=stage.ordinal, name=stage.name,
+                             candidates=stage.candidates)
+                saved.setdefault('order', self._next_order())
+                if stage.skip_reason:
+                    saved.update(status='skipped', reason=stage.skip_reason, checkpoint_saved=False)
+                    self.log.info('Skipping extended stage %d for %s: %s', stage.ordinal, bssid, stage.skip_reason)
+                elif saved.get('checkpoint_saved') and not Path(path).is_file():
+                    saved.update(status='failed', error='Saved stage checkpoint is missing')
+                    self.log.error('Saved checkpoint is missing for %s, stage %s', bssid, stage.id)
+                records[stage.id] = saved
+            result['offline'] = {'profile': self.profile_id, 'hash_sha256': hash_sha,
+                                 'tool_fingerprint': self.tool_fingerprint, 'stages': records,
+                                 'recovered': bool(result.pop('_recovered_verified', False)
+                                                   or (same_hash and old.get('recovered')))}
+            self.submitted.add(bssid)
+            self._refresh(result)
+            ready = self._ready_for(result)
+            if self.active is not None and ready is not None:
+                if (ready.group == 'default' and
+                        (self.active.stage.group == 'extended' or ready.ordinal < self.active.stage.ordinal)):
+                    self.log.info('New default task preempts %s: %s', self.active.stage.id, bssid)
+                    self.preempt.set()
+            self.snapshot()
+            self.condition.notify_all()
+
+    def _refresh(self, result):
+        offline = result['offline']
+        if offline.get('recovered'):
+            result.update(guess_status='recovered', fallback_status='cancelled')
+            return
+        for group, field in (('default', 'guess_status'), ('extended', 'fallback_status')):
+            if group == 'extended' and not self.extended:
+                result[field] = 'disabled'
+                continue
+            records = [r for r in offline['stages'].values() if r['group'] == group]
+            statuses = [r['status'] for r in records]
+            if not records:
+                state = 'disabled' if group == 'extended' else 'exhausted'
+            elif all(s in self.TERMINAL for s in statuses):
+                state = 'exhausted'
+            elif 'failed' in statuses:
+                state = 'failed'
+            elif 'running' in statuses:
+                state = 'running'
+            elif 'interrupted' in statuses:
+                state = 'interrupted'
+            elif 'budget_ended' in statuses:
+                state = 'budget_ended'
+            else:
+                state = 'queued' if group == 'default' else 'waiting'
+            result[field] = state
+
+    def _ready_for(self, result):
+        if result['bssid'] not in self.submitted or result['offline'].get('recovered'):
+            return None
+        records = result['offline']['stages']
+        for stage in self.definitions[result['bssid']]:
+            status = records[stage.id]['status']
+            if status in self.TERMINAL:
+                continue
+            if status != 'waiting':
+                return None
+            if stage.group == 'extended':
+                if not self.extended or (self.deadline is not None and time.monotonic() >= self.deadline):
+                    return None
+            return stage
+        return None
+
+    def _candidates(self, group=None):
+        choices = []
+        for result in self.results:
+            stage = self._ready_for(result)
+            if stage is not None and (group is None or stage.group == group):
+                record = result['offline']['stages'][stage.id]
+                choices.append((stage.ordinal, record['order'], result['bssid'], result, stage))
+        return choices
+
+    def _dictionary_candidates(self):
+        return self._candidates('default')
+
+    def _fallback_candidates(self):
+        return self._candidates('extended')
+
+    def _choose(self):
+        choices = self._candidates()
+        if not choices:
+            return None
+        _, _, _, result, stage = min(choices, key=lambda item: item[:3])
+        record = result['offline']['stages'][stage.id]
+        return OfflineTask(result, stage.group, record['restore_file'],
+                           resume=Path(record['restore_file']).is_file(), stage=stage)
+
+    def needs_rotation(self, task):
+        with self.condition:
+            return any(item[0] <= task.stage.ordinal for item in self._candidates())
+
+    def _record(self, task):
+        return task.result['offline']['stages'][task.stage.id]
+
+    def _budget_ended(self):
+        if not self.extended or self.deadline is None or time.monotonic() < self.deadline:
+            return
+        for result in self.results:
+            if result['bssid'] not in self.submitted:
+                continue
+            for record in result['offline']['stages'].values():
+                if record['group'] == 'extended' and record['status'] == 'waiting':
+                    record['status'] = 'budget_ended'
+            self._refresh(result)
+
+    def _work(self):
+        last_snapshot = time.monotonic()
+        while True:
+            with self.condition:
+                if self.stop_event.is_set():
+                    for result in self.results:
+                        if result['bssid'] in self.submitted:
+                            for record in result['offline']['stages'].values():
+                                if record['status'] == 'waiting':
+                                    record['status'] = 'interrupted'
+                            self._refresh(result)
+                    self.snapshot()
+                    return
+                self._budget_ended()
+                task = self._choose()
+                if task is None:
+                    if self.producer_finished:
+                        self.snapshot()
+                        return
+                    if time.monotonic() - last_snapshot >= 10:
+                        self.snapshot()
+                        last_snapshot = time.monotonic()
+                    self.condition.wait(timeout=0.5)
+                    continue
+                self.active = task
+                self.preempt.clear()
+                self._record(task)['status'] = 'running'
+                self._refresh(task.result)
+                self.log.info('%s [%d/10] %s for %s (%s)%s; candidate upper bound %s',
+                              task.stage.group.capitalize(), task.stage.ordinal, task.stage.name,
+                              task.result.get('ssid', ''), task.result['bssid'],
+                              ' from checkpoint' if task.resume else '', f'{task.stage.candidates:,}')
+                self.snapshot()
+            started = time.monotonic()
+            try:
+                outcome = self.execute(task, self.preempt, lambda: self.needs_rotation(task))
+            except Exception as error:
+                outcome = TaskOutcome('failed', -1, error=str(error))
+            with self.condition:
+                record = self._record(task)
+                record.update(returncode=outcome.returncode, checkpoint_saved=outcome.checkpoint,
+                              checkpoint_reused=outcome.checkpoint_reused)
+                record['active_seconds'] = record.get('active_seconds', 0) + time.monotonic() - started
+                if outcome.error:
+                    record['error'] = outcome.error
+                else:
+                    record.pop('error', None)
+                if outcome.status in ('paused', 'interrupted'):
+                    record['status'] = 'waiting'
+                    if not self.preempt.is_set():
+                        record['order'] = self._next_order()
+                    record['preemptions'] = record.get('preemptions', 0) + int(self.preempt.is_set())
+                else:
+                    record['status'] = outcome.status
+                if outcome.status == 'recovered':
+                    task.result['offline']['recovered'] = True
+                self._refresh(task.result)
+                self.log.info('Stage %s result for %s: %s%s', task.stage.id, task.result['bssid'],
+                              outcome.status, ' (existing checkpoint retained)' if outcome.checkpoint_reused else '')
+                if outcome.error:
+                    self.log.error('Stage error for %s: %s', task.result['bssid'], outcome.error)
                 self.active = None
                 self.snapshot()
                 self.condition.notify_all()

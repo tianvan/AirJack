@@ -118,6 +118,8 @@ class BatchCaptureTests(unittest.TestCase):
         self.channel.channelNumber.return_value = 6
 
     def cracker(self, arguments, fallback_enabled=False):
+        if '--candidate-profile' not in arguments:
+            arguments = arguments + ['--candidate-profile', 'legacy']
         if not fallback_enabled:
             arguments = arguments + ['--no-bruteforce-fallback']
         if "--batch" in arguments and "-m" not in arguments:
@@ -1079,6 +1081,62 @@ class BatchCaptureTests(unittest.TestCase):
         self.assertIn('--backend-ignore-metal', command)
         self.assertEqual(command[command.index('--backend-devices-virtmulti')+1], '2')
         self.assertEqual(command[command.index('--backend-devices-virthost')+1], '1')
+
+    def test_cn_profile_options_and_reset_are_explicit_and_not_repeated_on_resume(self):
+        args = airjack.setup_argparse().parse_args(['--batch', '--dry-run'])
+        with patch.object(airjack.ConfigManager, 'load_config', return_value={}):
+            default = airjack.WiFiCracker(args)
+        self.addCleanup(default.sudo_session.close)
+        self.assertEqual(getattr(default.args, 'candidate_profile', None), 'cn')
+        words = Path(self.directory.name) / 'words.txt'
+        words.write_text('12345678\n')
+        cracker = self.cracker(['--batch', '-m', '1', '-w', str(words), '--candidate-profile', 'cn',
+                                '--candidate-year', '2000', '--factory-profile', FIRST_AP + '=hex8-lower',
+                                '--reset-offline-progress'], fallback_enabled=True)
+        self.assertEqual(cracker.factory_profiles, {FIRST_AP: 'hex8-lower'})
+        self.assertEqual(cracker.args.candidate_year, 2000)
+        self.assertTrue(cracker.args.reset_offline_progress)
+        self.assertNotIn('reset_offline_progress', cracker._batch_config())
+
+    def test_cn_batch_dispatches_profile_stages_in_group_order(self):
+        from candidate_profiles import CandidateStage
+        from types import SimpleNamespace
+        words = Path(self.directory.name) / 'words.txt'
+        words.write_text('12345678\n')
+        cracker = self.cracker(['--batch', '-m', '1', '-w', str(words), '--candidate-profile', 'cn',
+                                '--output-dir', self.directory.name], fallback_enabled=True)
+        cracker.networks = [self.network(FIRST_AP)]
+        stages = [CandidateStage('test-' + str(n), n, str(n), ('-a', '0', str(words)), (words,), 1)
+                  for n in (1, 4, 5, 6, 7, 9, 10)]
+        profile = SimpleNamespace(directory=Path(self.directory.name), counts={'dictionary': 1},
+                                  stages=lambda *args, **kwargs: stages)
+        calls = []
+        def run(command, **kwargs):
+            task = kwargs['task']
+            calls.append((task.stage.ordinal, kwargs.get('deadline')))
+            self.assertEqual(command, task.stage.command(cracker.hashcat_path, task.result['hashcat_file']))
+            cracker.last_hashcat_outcome = airjack.TaskOutcome('exhausted', 1)
+            return True
+        with patch.object(airjack, 'prepare_profile', return_value=profile), \
+                patch.object(cracker, '_run_hashcat', side_effect=run), \
+                patch.object(cracker, 'capture_networks', side_effect=lambda bssids, *a, **k:
+                             self.write_group_capture(cracker, bssids)):
+            self.assertEqual(cracker.run_batch(), 0)
+        self.assertEqual([n for n, _ in calls], [1, 4, 5, 6, 7, 9, 10])
+        self.assertTrue(all(deadline is None for n, deadline in calls if n <= 6))
+        self.assertTrue(all(deadline is not None for n, deadline in calls if n >= 7))
+        result = self.summary()['results'][0]
+        self.assertEqual(result['offline']['profile'], 'cn-wpa-v1')
+        self.assertEqual(result['fallback_status'], 'exhausted')
+
+    def test_cn_cleanup_protects_input_until_extended_stages_finish(self):
+        cracker = self.cracker(['--batch', '--candidate-profile', 'cn'])
+        result = {'status': 'captured', 'guess_status': 'exhausted', 'offline': {
+            'profile': 'cn-wpa-v1', 'stages': {'dictionary': {'status': 'exhausted'},
+                                             'phone': {'status': 'budget_ended'}}}}
+        self.assertFalse(cracker._cleanup_allowed(result, True))
+        result['offline']['stages']['phone']['status'] = 'exhausted'
+        self.assertTrue(cracker._cleanup_allowed(result, True))
 
     def test_resume_uses_local_executable_selection_and_explicit_override(self):
         run = Path(self.directory.name) / 'untrusted'

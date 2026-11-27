@@ -61,10 +61,11 @@ import json
 import tempfile
 from pathlib import Path
 from offline_jobs import (
-    STATE_VERSION, CheckpointRunner, OfflineScheduler, RunDirectoryLock,
+    STATE_VERSION, CheckpointRunner, OfflineScheduler, ProfileScheduler, RunDirectoryLock,
     TaskOutcome, atomic_json, confined_artifact_path, file_fingerprint, load_run_state,
     recover_orphan, resolve_resume_directory,
 )
+from candidate_profiles import PROFILE_ID, FACTORY_FORMATS, prepare_profile
 from os.path import expanduser, join, exists, dirname, abspath
 from time import sleep
 from typing import List, Dict, Tuple, Optional, Any, Union, Callable
@@ -611,6 +612,13 @@ def parse_bssid(value: str) -> str:
     return normalized
 
 
+def parse_factory_profile(value: str) -> str:
+    bssid, separator, name = value.partition('=')
+    if not separator or name not in FACTORY_FORMATS:
+        raise argparse.ArgumentTypeError('Factory profile must be BSSID=' + '|'.join(FACTORY_FORMATS))
+    return parse_bssid(bssid) + '=' + name
+
+
 def positive_seconds(value: str) -> int:
     seconds = int(value)
     if seconds <= 0:
@@ -754,6 +762,8 @@ class WiFiCracker:
         self.args = args
         self.resume_document = None
         self._explicit_batch = getattr(args, 'batch', None) is not None
+        self._explicit_digit_limits = any(getattr(args, key, None) is not None
+                                          for key in ('fallback_min_digits', 'fallback_max_digits'))
         if getattr(args, 'resume', None) is not None:
             if args.network_index is not None:
                 raise ValueError('--resume cannot be combined with --network-index')
@@ -767,7 +777,8 @@ class WiFiCracker:
             for name in ('mode', 'wordlist', 'pattern', 'capture_tool', 'interface',
                          'capture_timeout', 'handshake_grace', 'exclude_ssid', 'capture_file', 'hashcat_file',
                          'bruteforce_fallback', 'fallback_min_digits',
-                         'fallback_max_digits', 'fallback_slice', 'hashcat_virtmulti'):
+                         'fallback_max_digits', 'fallback_slice', 'hashcat_virtmulti',
+                         'candidate_profile', 'candidate_year', 'factory_profiles'):
                 if getattr(args, name, None) is None and name in saved:
                     setattr(args, name, saved[name])
             for name in ('optimize', 'deauth', 'cleanup', 'capture_only'):
@@ -826,6 +837,20 @@ class WiFiCracker:
 
         self.args.capture_only = getattr(self.args, 'capture_only', False)
         self.args.output_dir = getattr(self.args, 'output_dir', join(BASE_DIR, 'captures'))
+        if getattr(self.args, 'candidate_profile', None) is None:
+            self.args.candidate_profile = self.config.get('candidate_profile', 'cn')
+        if self.args.candidate_profile not in ('cn', 'legacy'):
+            raise ValueError('candidate_profile must be cn or legacy')
+        if getattr(self.args, 'candidate_year', None) is None:
+            self.args.candidate_year = int(self.config.get('candidate_year', time.localtime().tm_year))
+        if not 1900 <= self.args.candidate_year <= 2100:
+            raise ValueError('candidate_year must be between 1900 and 2100')
+        self.args.reset_offline_progress = getattr(self.args, 'reset_offline_progress', False)
+        self.args.factory_profiles = getattr(self.args, 'factory_profiles', None) or []
+        self.factory_profiles = {}
+        for entry in self.args.factory_profiles:
+            bssid, name = parse_factory_profile(entry).split('=', 1)
+            self.factory_profiles[bssid] = name
         self.args.exclude_ssid = list(dict.fromkeys(
             ['HUAWEI_WLAN'] + (getattr(self.args, 'exclude_ssid', None) or [])))
         for name, default in (('fallback_min_digits', 8), ('fallback_max_digits', 10),
@@ -855,6 +880,8 @@ class WiFiCracker:
         if self.batch_mode and not self.args.capture_only:
             if self.args.mode is None:
                 self.args.mode = 1
+            if self.args.mode == 1 and self.args.candidate_profile == 'cn' and self._explicit_digit_limits:
+                raise ValueError('--fallback-min-digits/--fallback-max-digits require --candidate-profile legacy')
             if self.args.mode == 1 and self.args.wordlist is None:
                 self.args.wordlist = self.config.get(
                     'wordlist', join(BASE_DIR, 'wordlists', 'wpa-dictionary.txt'))
@@ -865,6 +892,9 @@ class WiFiCracker:
                     raise ValueError("Batch brute-force mode requires -p PATTERN.")
         if self.args.wordlist:
             self.args.wordlist = expanduser(self.args.wordlist)
+        if self.args.reset_offline_progress and (not self.batch_mode or self.args.capture_only
+                                                or self.args.mode != 1 or self.args.candidate_profile != 'cn'):
+            raise ValueError('--reset-offline-progress requires batch dictionary mode with the cn profile')
 
         # Set defaults for required arguments (always needed, even without config)
         if self.args.capture_file is None:
@@ -1867,7 +1897,8 @@ class WiFiCracker:
                  'capture_timeout', 'handshake_grace', 'exclude_ssid', 'capture_file', 'hashcat_file',
                  'hashcat_path', 'airsnare_path', 'zizzania_path',
                  'bruteforce_fallback', 'fallback_min_digits', 'fallback_max_digits',
-                 'fallback_slice', 'hashcat_virtmulti', 'optimize', 'deauth', 'cleanup', 'capture_only')
+                 'fallback_slice', 'hashcat_virtmulti', 'candidate_profile', 'candidate_year',
+                 'factory_profiles', 'optimize', 'deauth', 'cleanup', 'capture_only')
         config = {name: getattr(self.args, name, None) for name in names}
         config['hashcat_path'] = self.hashcat_path
         config['batch_bssids'] = list(self.args.batch or [])
@@ -1973,6 +2004,9 @@ class WiFiCracker:
             return True
         if result.get('guess_status') != 'exhausted':
             return False
+        if result.get('offline', {}).get('profile'):
+            return all(stage.get('status') in ('exhausted', 'recovered', 'skipped')
+                       for stage in result['offline'].get('stages', {}).values())
         stages = result.get('offline', {}).get('fallback', {})
         if any(stage.get('status') not in ('exhausted', 'recovered') for stage in stages.values()):
             return False
@@ -2025,7 +2059,14 @@ class WiFiCracker:
                 self.log.info(f"DRY RUN: Would capture {bssid} for up to {self.args.capture_timeout}s")
             if not self.args.capture_only:
                 self.log.info(f"DRY RUN: Would guess offline as each AP is verified, alongside capture, in mode {self.args.mode} using {self.args.wordlist or self.args.pattern}")
-                if self.args.mode == 1 and self.args.bruteforce_fallback:
+                if self.args.mode == 1 and self.args.candidate_profile == 'cn':
+                    self.log.info('DRY RUN: cn profile defaults are stages 1-6; extended stages 7-10 are %s',
+                                  'enabled' if self.args.bruteforce_fallback else 'disabled')
+                    self.log.info('DRY RUN: Stage 10 uses dates + two digits, repeated five-digit blocks and finite fragments; no exhaustive 10-digit mask')
+                    self.log.info('DRY RUN: Old offline progress restarts once on migration; subsequent cn-profile runs resume their own checkpoints')
+                    if self.args.reset_offline_progress:
+                        self.log.info('DRY RUN: Would explicitly restart cn offline stages, preserving captures')
+                elif self.args.mode == 1 and self.args.bruteforce_fallback:
                     self.log.info('DRY RUN: Idle fallback uses %d-%d numeric digits, %ds slices; dictionaries preempt and checkpoints resume',
                                   self.args.fallback_min_digits, self.args.fallback_max_digits, self.args.fallback_slice)
             return 0
@@ -2086,11 +2127,29 @@ class WiFiCracker:
         rounds = str(self.args.rounds) if self.args.rounds else 'unlimited'
         self.log.info(f'Batch limits: {rounds} rounds, {self.args.run_hours:g}h for this start/resume')
         guess_thread = None
+        candidate_profile = None
+        if guess_enabled and self.args.mode == 1 and self.args.candidate_profile == 'cn':
+            self.log.info('Preparing/verifying cn candidate inputs (default 1-6, extended 7-10)...')
+            candidate_profile = prepare_profile(
+                self.args.wordlist, Path(BASE_DIR) / 'wordlists',
+                Path(BASE_DIR) / 'wordlists' / 'generated', self.args.candidate_year)
+            self.log.info('Candidate inputs: %s; merged dictionary %s words; date upper year %d',
+                          candidate_profile.directory, f"{candidate_profile.counts['dictionary']:,}",
+                          self.args.candidate_year)
 
         def execute(task, preempt, rotate):
             self.last_hashcat_returncode = None
             self.last_hashcat_outcome = None
-            if task.kind == 'dictionary':
+            if task.stage is not None:
+                command = task.stage.command(self.hashcat_path, task.result['hashcat_file'])
+                if self.args.optimize:
+                    command.append('-O')
+                success = self._run_hashcat(command, hashcat_file=task.result['hashcat_file'],
+                                           stop_event=stop_guessing, task=task,
+                                           preempt_event=preempt,
+                                           deadline=deadline if task.stage.group == 'extended' else None,
+                                           slice_seconds=self.args.fallback_slice, rotate=rotate)
+            elif task.kind == 'dictionary':
                 success = self.crack_capture(hashcat_file=task.result['hashcat_file'],
                                              stop_event=stop_guessing, task=task)
             else:
@@ -2110,16 +2169,26 @@ class WiFiCracker:
             return TaskOutcome('exhausted' if code == 1 else 'recovered', code or 0)
 
         if guess_enabled:
-            self.offline_scheduler = OfflineScheduler(
-                results, execute, wordlist=self.args.wordlist, mode=self.args.mode,
-                fallback=self.args.bruteforce_fallback,
-                min_digits=self.args.fallback_min_digits, max_digits=self.args.fallback_max_digits,
-                slice_seconds=self.args.fallback_slice, deadline=deadline,
-                stop_event=stop_guessing, lock=results_lock, snapshot=save_results,
-                logger=self.log, tool_fingerprint=tool_fingerprint,
-                options_fingerprint=json.dumps({'mode': self.args.mode, 'pattern': self.args.pattern,
-                                                'optimize': self.args.optimize,
-                                                'fallback_charset': 'digits', 'markov_disable': True}, sort_keys=True))
+            if candidate_profile is not None:
+                self.offline_scheduler = ProfileScheduler(
+                    results, execute, lambda result: candidate_profile.stages(
+                        result['bssid'], self.factory_profiles),
+                    profile_id=PROFILE_ID, deadline=deadline, stop_event=stop_guessing,
+                    lock=results_lock, snapshot=save_results, logger=self.log,
+                    tool_fingerprint=tool_fingerprint + ':optimize=' + str(self.args.optimize),
+                    reset_progress=self.args.reset_offline_progress,
+                    extended=self.args.bruteforce_fallback)
+            else:
+                self.offline_scheduler = OfflineScheduler(
+                    results, execute, wordlist=self.args.wordlist, mode=self.args.mode,
+                    fallback=self.args.bruteforce_fallback,
+                    min_digits=self.args.fallback_min_digits, max_digits=self.args.fallback_max_digits,
+                    slice_seconds=self.args.fallback_slice, deadline=deadline,
+                    stop_event=stop_guessing, lock=results_lock, snapshot=save_results,
+                    logger=self.log, tool_fingerprint=tool_fingerprint,
+                    options_fingerprint=json.dumps({'mode': self.args.mode, 'pattern': self.args.pattern,
+                                                    'optimize': self.args.optimize,
+                                                    'fallback_charset': 'digits', 'markov_disable': True}, sort_keys=True))
             guess_thread = self.offline_scheduler
             for result in results:
                 if (result.get('status') == 'captured' and not result.get('excluded')
@@ -3099,7 +3168,7 @@ class WiFiCracker:
                 def save_tick():
                     if self.offline_scheduler:
                         with self.offline_scheduler.condition:
-                            self.log.info('Offline queues: %d dictionary APs, %d idle-fallback APs waiting',
+                            self.log.info('Offline queues: %d default/dictionary APs, %d extended/fallback APs waiting',
                                           len(self.offline_scheduler._dictionary_candidates()),
                                           len(self.offline_scheduler._fallback_candidates()))
                     if self._save_offline_state:
@@ -3333,16 +3402,25 @@ def setup_argparse() -> argparse.ArgumentParser:
     parser.add_argument('-o', '--optimize', action='store_true',
                       help='Enable hashcat optimization (default: from config or disabled)')
     fallback = parser.add_mutually_exclusive_group()
-    fallback.add_argument('--no-bruteforce-fallback', dest='bruteforce_fallback', action='store_false', default=None,
-                          help='Disable idle numeric fallback after the batch dictionary is exhausted')
-    fallback.add_argument('--bruteforce-fallback', dest='bruteforce_fallback', action='store_true',
-                          help='Enable dictionary-priority idle numeric fallback (batch dictionary default)')
+    fallback.add_argument('--no-extended-wordlists', '--no-bruteforce-fallback', dest='bruteforce_fallback', action='store_false', default=None,
+                          help='Disable cn extended stages 7-10 (or numeric fallback in the legacy profile)')
+    fallback.add_argument('--extended-wordlists', '--bruteforce-fallback', dest='bruteforce_fallback', action='store_true',
+                          help='Enable ordered extended stages after defaults (batch dictionary default)')
+    parser.add_argument('--candidate-profile', choices=['cn', 'legacy'], default=None,
+                        help='Batch dictionary pipeline: cn defaults 1-6 then extensions 7-10 (default), or legacy numeric fallback')
+    parser.add_argument('--candidate-year', type=int, default=None, metavar='YEAR',
+                        help='Last year for generated dates (1900-2100); current year on a new run, saved year on resume')
+    parser.add_argument('--factory-profile', dest='factory_profiles', type=parse_factory_profile,
+                        action='append', default=None, metavar='BSSID=FORMAT',
+                        help='Verified label format for one AP: ' + ', '.join(FACTORY_FORMATS))
+    parser.add_argument('--reset-offline-progress', action='store_true',
+                        help='Restart cn offline stages on this invocation, keeping captures and recovered results')
     parser.add_argument('--fallback-min-digits', type=positive_seconds, default=None, metavar='COUNT',
-                        help='Minimum numeric fallback length (default: 8, WPA minimum)')
+                        help='Legacy profile only: minimum numeric fallback length (default: 8)')
     parser.add_argument('--fallback-max-digits', type=positive_seconds, default=None, metavar='COUNT',
-                        help='Maximum numeric fallback length (default: 10)')
+                        help='Legacy profile only: maximum numeric fallback length (default: 10)')
     parser.add_argument('--fallback-slice', type=positive_seconds, default=None, metavar='SECONDS',
-                        help='Time slice before rotating same-length fallback tasks (default: 300)')
+                        help='Time slice before rotating equal-priority offline tasks (default: 300)')
 
     # Misc options
     parser.add_argument('--auth-timeout', type=int, default=None,
