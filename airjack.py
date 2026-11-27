@@ -767,7 +767,7 @@ class WiFiCracker:
             for name in ('mode', 'wordlist', 'pattern', 'capture_tool', 'interface',
                          'capture_timeout', 'handshake_grace', 'exclude_ssid', 'capture_file', 'hashcat_file',
                          'bruteforce_fallback', 'fallback_min_digits',
-                         'fallback_max_digits', 'fallback_slice'):
+                         'fallback_max_digits', 'fallback_slice', 'hashcat_virtmulti'):
                 if getattr(args, name, None) is None and name in saved:
                     setattr(args, name, saved[name])
             for name in ('optimize', 'deauth', 'cleanup', 'capture_only'):
@@ -828,13 +828,16 @@ class WiFiCracker:
         self.args.output_dir = getattr(self.args, 'output_dir', join(BASE_DIR, 'captures'))
         self.args.exclude_ssid = list(dict.fromkeys(
             ['HUAWEI_WLAN'] + (getattr(self.args, 'exclude_ssid', None) or [])))
-        for name, default in (('fallback_min_digits', 8), ('fallback_max_digits', 10), ('fallback_slice', 300)):
+        for name, default in (('fallback_min_digits', 8), ('fallback_max_digits', 10),
+                              ('fallback_slice', 300), ('hashcat_virtmulti', 1)):
             if getattr(self.args, name, None) is None:
                 setattr(self.args, name, int(self.config.get(name, default)))
         if not 8 <= self.args.fallback_min_digits <= self.args.fallback_max_digits <= 63:
             raise ValueError('Fallback digits must satisfy 8 <= minimum <= maximum <= 63')
         if self.args.fallback_slice <= 0:
             raise ValueError('fallback_slice must be greater than zero')
+        if self.args.hashcat_virtmulti <= 0:
+            raise ValueError('hashcat_virtmulti must be greater than zero')
         if getattr(self.args, 'bruteforce_fallback', None) is None:
             self.args.bruteforce_fallback = str_to_bool(self.config.get('bruteforce_fallback', True))
         if getattr(self.args, 'capture_timeout', None) is None:
@@ -1864,7 +1867,7 @@ class WiFiCracker:
                  'capture_timeout', 'handshake_grace', 'exclude_ssid', 'capture_file', 'hashcat_file',
                  'hashcat_path', 'airsnare_path', 'zizzania_path',
                  'bruteforce_fallback', 'fallback_min_digits', 'fallback_max_digits',
-                 'fallback_slice', 'optimize', 'deauth', 'cleanup', 'capture_only')
+                 'fallback_slice', 'hashcat_virtmulti', 'optimize', 'deauth', 'cleanup', 'capture_only')
         config = {name: getattr(self.args, name, None) for name in names}
         config['hashcat_path'] = self.hashcat_path
         config['batch_bssids'] = list(self.args.batch or [])
@@ -3060,6 +3063,9 @@ class WiFiCracker:
         """
         hashcat_file = self.hashcat_file if hashcat_file is None else hashcat_file
         cmd = list(cmd)
+        if self.args.hashcat_virtmulti > 1:
+            cmd += ['--backend-ignore-metal', '--backend-devices-virtmulti', str(self.args.hashcat_virtmulti),
+                    '--backend-devices-virthost', '1']
         batch_directory = self.batch_directory
         if stop_event is not None and stop_event.is_set():
             return False
@@ -3275,6 +3281,8 @@ def setup_argparse() -> argparse.ArgumentParser:
     # Tool paths
     parser.add_argument('--hashcat-path', default=None,
                       help='Path to hashcat executable (default: from config or ~/hashcat/hashcat)')
+    parser.add_argument('--hashcat-virtmulti', type=positive_seconds, default=None, metavar='COUNT',
+                        help='Use COUNT virtual OpenCL instances on the GPU (default: 1); keeps task restore positions')
     parser.add_argument('--airsnare-path', default=None,
                       help='Path to airsnare executable (default: from config or ~/airsnare/src/airsnare)')
     parser.add_argument('--zizzania-path', default=None,

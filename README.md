@@ -163,6 +163,9 @@ Cracking Options:
   -p PATTERN, --pattern PATTERN
                         Pattern for brute-force attack
   -o, --optimize        Enable hashcat optimization
+  --hashcat-virtmulti COUNT
+                        Virtual OpenCL instances per GPU (default: 1)
+                        Values above 1 select OpenCL and preserve restore positions
 
 Misc Options:
   --auth-timeout SECONDS
@@ -223,6 +226,18 @@ Batch dictionary mode enables idle numeric fallback by default. An AP whose dict
 
 Ctrl+C, terminal hangup, and SIGTERM request a checkpoint and save `state.json`, its last valid backup, and `summary.json`. Critical logs also go to `run.log`. Forced termination or power loss resumes from the last on-disk checkpoint and may repeat a tail of the search. A missing saved checkpoint is reported rather than silently skipping work. Changed wordlist/input/tool fingerprints invalidate affected unfinished restore positions; completed numeric stages remain valid when only the dictionary changes. Hashcat 8 resumes with explicit task arguments plus `--restore-position`; `--restore` alone only prints a command. Cleanup preserves inputs needed by unfinished searches.
 
+If Hashcat takes longer than 30 seconds to stop at a requested checkpoint, AirJack stops its child process. When that controlled stop leaves a saved restore file, the task remains resumable instead of being marked failed. Logs and task state distinguish reusing an existing checkpoint from saving a new one; work after the last saved position may repeat.
+
+`--hashcat-virtmulti COUNT` changes GPU work distribution without changing candidate order or invalidating saved positions. The default is 1. Values above 1 use OpenCL with one virtual host and disable the Metal backend. On the tested Mac mini (Apple M6, 24 GiB, macOS 27.2.1, Hashcat 8.0.0), sequential mode-22000 benchmarks measured:
+
+| Virtual instances | Aggregate speed | Change from 1 |
+| --- | ---: | ---: |
+| 1 | 229.0 kH/s | — |
+| 2 | 253.5 kH/s | +10.7% |
+| 4 | 248.2 kH/s | +8.4% |
+
+Two instances were fastest among these measurements; benchmark speed is not a guarantee of sustained task speed. At 253.5 kH/s, one complete 10-digit range takes about 11 hours per AP before startup and checkpoint overhead. Default fallback covers 8–10 digits, not the full mixed-character password space. This Hashcat build exposes only pure kernels for mode 22000 and ignores `-w`/`--workload-profile`, so neither `-O` nor `-w 4` supplies a measured improvement here. Its Metal-only benchmark failed to compile an include despite the header existing on disk; OpenCL was verified with known-password PMKID and EAPOL inputs. Metal and OpenCL device listings refer to the same physical GPU on this machine.
+
 Executable paths come from local configuration, tool discovery, or explicit command-line options. Resume data supplies task state and artifact paths. Copied run directories rebase saved artifacts into the current run, and cleanup checks that each resolved path belongs to that run. Lock files must be regular files with a single link, and symbolic links are rejected before opening.
 
 The main program runs as the current user. It authenticates with `sudo` once before scanning and renews the terminal's cached credentials every 30 seconds until reconnection and cleanup finish. Batch mode automatically reconnects to the original Wi-Fi and uses separate directories for each run and BSSID. Each run saves `summary.json`, captured files, a hashcat potfile, and `recovered.txt` when a password is recovered. Ordinary sudo credential caching must be enabled for renewal to work.
@@ -249,6 +264,9 @@ The conwnet candidates include numeric, pinyin, keyboard, English, and date patt
 
 # Resume the latest run, discover current APs, and enable dictionary-first numeric fallback
 ./venv/bin/python3 airjack.py --resume --batch -m 1 --bruteforce-fallback --capture-tool tcpdump
+
+# Resume with the measured two-instance OpenCL setting and a fresh 24-hour window
+./venv/bin/python3 airjack.py --resume --batch -m 1 --bruteforce-fallback --capture-tool tcpdump --hashcat-virtmulti 2 --run-hours 24 --rounds 0
 
 # Resume an exact directory and keep its saved target scope
 ./venv/bin/python3 airjack.py --resume captures/<run-directory>

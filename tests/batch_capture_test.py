@@ -636,9 +636,6 @@ class BatchCaptureTests(unittest.TestCase):
         root = Path(self.directory.name)
         cracker.capture_file = str(root / "capture.pcap")
         cracker.hashcat_file = str(root / "capture.hc22000")
-        sudo = root / "sudo"
-        sudo.write_text('#!/bin/sh\nshift\nexec "$@"\n')
-        sudo.chmod(0o755)
         backend = root / "backend"
         handshake_log = '' if capture_tool == 'tcpdump' else 'printf "[+] ^_^ Full handshake for a test client\\n"\n'
         finish_capture = 'sleep 1\nprintf good >> "$output"\n' if complete else ''
@@ -653,7 +650,6 @@ class BatchCaptureTests(unittest.TestCase):
             + handshake_log + finish_capture +
             'exec sleep 10\n'
         )
-        backend.chmod(0o755)
         cracker.capture_tool = capture_tool
         cracker.capture_path = str(backend)
         targets = {
@@ -677,8 +673,13 @@ class BatchCaptureTests(unittest.TestCase):
         reported = []
         start_backend = airjack.subprocess.Popen
 
-        def launch_backend(*args, **kwargs):
-            process = start_backend(*args, **kwargs)
+        def launch_backend(command, *args, **kwargs):
+            self.assertEqual(command[3:6], ['sudo', '-n', str(backend)])
+            # Fresh executable scripts can take longer than the capture deadline
+            # to start on macOS. Keep the real process-group launcher and capture
+            # I/O, but interpret this fixture with the installed shell directly.
+            command = command[:3] + ['/bin/sh', str(backend)] + command[6:]
+            process = start_backend(command, *args, **kwargs)
             processes.append(process)
             return process
 
@@ -688,7 +689,6 @@ class BatchCaptureTests(unittest.TestCase):
             reported.extend(hashes)
 
         with patch.object(cracker.sudo_session, "ensure", return_value=True), \
-                patch.dict(os.environ, {'PATH': str(root) + os.pathsep + os.environ['PATH']}), \
                 patch.object(airjack.subprocess, 'Popen', side_effect=launch_backend), \
                 patch.object(airjack.subprocess, "run", side_effect=convert):
             started = airjack.time.monotonic()
@@ -1060,6 +1060,25 @@ class BatchCaptureTests(unittest.TestCase):
         self.assertTrue(cracker.args.bruteforce_fallback)
         self.assertEqual((cracker.args.fallback_min_digits, cracker.args.fallback_max_digits,
                           cracker.args.fallback_slice), (8, 10, 300))
+
+    def test_virtual_device_option_reaches_hashcat_with_opencl_selection(self):
+        wordlist = Path(self.directory.name) / 'words.txt'
+        wordlist.write_text('12345678\n')
+        cracker = self.cracker(['--batch', '-m', '1', '-w', str(wordlist), '--hashcat-virtmulti', '2'])
+        cracker.batch_directory = self.directory.name
+        hashes = Path(self.directory.name) / 'capture.hc22000'
+        hashes.write_text('fixture hash')
+        executable = Path(self.directory.name) / 'fake-hashcat.py'
+        executable.write_text(f'#!{sys.executable}\nimport sys,json\nfrom pathlib import Path\n'
+                              'Path(__file__).with_suffix(".args.json").write_text(json.dumps(sys.argv[1:]))\n'
+                              'sys.exit(1)\n')
+        executable.chmod(0o755)
+        cracker.hashcat_path = str(executable)
+        self.assertTrue(cracker.crack_capture(hashcat_file=str(hashes)))
+        command = json.loads(executable.with_suffix('.args.json').read_text())
+        self.assertIn('--backend-ignore-metal', command)
+        self.assertEqual(command[command.index('--backend-devices-virtmulti')+1], '2')
+        self.assertEqual(command[command.index('--backend-devices-virthost')+1], '1')
 
     def test_resume_uses_local_executable_selection_and_explicit_override(self):
         run = Path(self.directory.name) / 'untrusted'

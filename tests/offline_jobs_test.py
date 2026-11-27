@@ -293,6 +293,7 @@ class CheckpointRunnerTests(unittest.TestCase):
             'p = Path(sys.argv[sys.argv.index("--restore-file-path") + 1])\n'
             'resumed = "--restore-position" in sys.argv\n'
             'position = int(p.read_text()) if resumed else 0\n'
+            'if "--slow-checkpoint" in sys.argv: p.write_text(str(position + 13))\n'
             'if not os.isatty(0): sys.exit(9)\n'
             'tty.setraw(0)\n'
             'p.with_suffix(".ready").write_text(json.dumps({"pid":os.getpid(), "position":position, "args":sys.argv}))\n'
@@ -302,11 +303,12 @@ class CheckpointRunnerTests(unittest.TestCase):
             '        char = os.read(0, 1)\n'
             '        with p.with_suffix(".keys").open("ab") as keys: keys.write(char)\n'
             '        if char == b"c":\n'
+            '            if "--slow-checkpoint" in sys.argv: continue\n'
             '            p.write_text(str(position + 13))\n'
             '            sys.exit(3)\n')
         self.script.chmod(0o755)
 
-    def run_and_preempt(self, resume=False, on_launch=None):
+    def run_and_preempt(self, resume=False, on_launch=None, slow_checkpoint=False):
         restore = self.root / 'fallback-8.restore'
         ready = restore.with_suffix('.ready')
         ready.unlink(missing_ok=True)
@@ -319,9 +321,11 @@ class CheckpointRunnerTests(unittest.TestCase):
             output.append(line)
             if line == 'READY':
                 ready_event.set()
-        runner = offline_jobs.CheckpointRunner(checkpoint_timeout=1)
+        runner = offline_jobs.CheckpointRunner(checkpoint_timeout=0.15 if slow_checkpoint else 1)
         command = [str(self.script), '--session', 'fixture-session', '--restore-file-path', str(restore)]
         extra = {}
+        if slow_checkpoint:
+            command.append('--slow-checkpoint')
         if on_launch:
             command += ['--intent-file', str(self.root / 'intent.json')]
             extra['on_launch'] = on_launch
@@ -341,6 +345,8 @@ class CheckpointRunnerTests(unittest.TestCase):
         self.assertTrue(outcomes[0].checkpoint)
         with self.assertRaises(ProcessLookupError):
             os.kill(saved['pid'], 0)
+        saved['checkpoint_reused'] = getattr(outcomes[0], 'checkpoint_reused', False)
+        saved['returncode'] = outcomes[0].returncode
         return saved
 
     def test_checkpoint_key_is_sent_once_and_position_is_restored(self):
@@ -357,6 +363,13 @@ class CheckpointRunnerTests(unittest.TestCase):
         self.run_and_preempt(on_launch=lambda: offline_jobs.atomic_json(
             self.root / 'intent.json', {'session': 'fixture-session', 'launching': True}))
         self.assertTrue(json.loads((self.root / 'intent.json').read_text())['launching'])
+
+    def test_controlled_checkpoint_timeout_reuses_saved_position_then_resumes(self):
+        first = self.run_and_preempt(slow_checkpoint=True)
+        self.assertTrue(first['checkpoint_reused'])
+        self.assertEqual((self.root / 'fallback-8.restore').read_text(), '13')
+        resumed = self.run_and_preempt(resume=True)
+        self.assertEqual(resumed['position'], 13)
 
 
 if __name__ == '__main__':

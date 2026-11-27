@@ -253,6 +253,7 @@ class TaskOutcome:
     returncode: int
     checkpoint: bool = False
     error: str = ''
+    checkpoint_reused: bool = False
 
 
 def process_identity(pid):
@@ -430,6 +431,7 @@ class CheckpointRunner:
             started = time.monotonic()
             requested_at = None
             request_reason = None
+            forced_stop = False
             tick_at = started
             while process.poll() is None:
                 now = time.monotonic()
@@ -448,6 +450,7 @@ class CheckpointRunner:
                         requested_at = now
                 elif now - requested_at >= self.checkpoint_timeout:
                     self.log.warning('Checkpoint wait expired; preserving the last saved position')
+                    forced_stop = True
                     stop_owned_process(process)
                 if on_tick is not None and now - tick_at >= 10:
                     on_tick()
@@ -465,6 +468,10 @@ class CheckpointRunner:
                 return TaskOutcome('exhausted', code)
             if code in (3, 4) and checkpoint:
                 return TaskOutcome('interrupted' if stop_event.is_set() else 'paused', code, True)
+            if forced_stop and checkpoint and code in (2, -signal.SIGINT, -signal.SIGTERM):
+                self.log.warning('Controlled stop will resume the existing checkpoint; unfinished tail may repeat')
+                return TaskOutcome('interrupted' if stop_event.is_set() else 'paused', code,
+                                   checkpoint=True, checkpoint_reused=True)
             if request_reason is not None and stop_event.is_set():
                 return TaskOutcome('interrupted', code, checkpoint)
             return TaskOutcome('failed', code, checkpoint, 'Hashcat exited without a usable checkpoint' if request_reason else '')
@@ -711,9 +718,12 @@ class OfflineScheduler(threading.Thread):
                 record['active_seconds'] = record.get('active_seconds', 0) + time.monotonic() - started
                 record['returncode'] = outcome.returncode
                 record['checkpoint_saved'] = outcome.checkpoint
+                record['checkpoint_reused'] = outcome.checkpoint_reused
                 if outcome.error:
                     record['error'] = outcome.error
                     self.log.error('Offline task failed for %s: %s', task.result['bssid'], outcome.error)
+                else:
+                    record.pop('error', None)
                 if task.kind == 'dictionary':
                     state = 'interrupted' if outcome.status in ('paused', 'interrupted') else outcome.status
                     record['status'] = state
@@ -731,7 +741,10 @@ class OfflineScheduler(threading.Thread):
                             record['order'] = self._next_order()
                         task.result['fallback_status'] = 'paused'
                         record['preemptions'] = record.get('preemptions', 0) + int(self.preempt.is_set())
-                        self.log.info('Fallback checkpoint saved for %s, %d digits', task.result['bssid'], task.digits)
+                        if outcome.checkpoint_reused:
+                            self.log.info('Fallback paused at the existing checkpoint for %s, %d digits', task.result['bssid'], task.digits)
+                        else:
+                            self.log.info('Fallback checkpoint saved for %s, %d digits', task.result['bssid'], task.digits)
                     else:
                         task.result['fallback_status'] = outcome.status
                         if outcome.status == 'exhausted' and any(
