@@ -256,6 +256,8 @@ Factory formats require `--factory-profile BSSID=FORMAT`; supported values are `
 
 `--resume [DIR]` continues saved capture and offline work in the same directory. With no DIR, it selects the latest valid run under the project's `captures/` directory, or under an explicit `--output-dir`. The selected directory is printed and locked against concurrent runs. Resume rescans current channels and skips recapturing existing usable hashes. **On the first migration to the cn profile, old offline computation records are archived and all new stages start fresh; captures, hashes and recovered results are retained.** Subsequent resumes keep the new stage completion records and checkpoints. `--reset-offline-progress` explicitly repeats that reset for one invocation and is not saved in configuration; leave it out of routine commands. Each start or resume receives a fresh `--run-hours` window (default 24 hours); stopped time does not consume this window. `--rounds` limits this invocation's scans while on-disk round numbers keep increasing. An older directory without saved scope defaults to its recorded BSSIDs; explicitly combine `--resume --batch` to discover new APs under the current filters.
 
+For normal continuation, use `./venv/bin/python3 airjack.py --resume`. It restores the saved mode, wordlist, candidate profile, extension setting, capture backend, GPU instance count and target scope. For example, a run started with `--hashcat-virtmulti 2` continues with two instances. The capture window and scan-round limit are fresh settings for each invocation: 24 hours and unlimited rounds by default. Add flags when you want to override those settings.
+
 Ctrl+C, terminal hangup, and SIGTERM request a checkpoint and save `state.json`, its last valid backup, and `summary.json`. Critical logs also go to `run.log`. Forced termination or power loss resumes from the last on-disk checkpoint and may repeat a tail of the search. A missing saved checkpoint is reported rather than silently skipping work. Changed stage inputs invalidate the affected stage; a changed tool binary invalidates unfinished restore positions. Unaffected completed stages are retained. Hashcat 8 resumes with explicit task arguments plus `--restore-position`; `--restore` alone only prints a command. Cleanup preserves inputs needed by unfinished searches, including temporarily disabled extensions.
 
 If Hashcat takes longer than 30 seconds to stop at a requested checkpoint, AirJack stops its child process. When that controlled stop leaves a saved restore file, the task remains resumable instead of being marked failed. Logs and task state distinguish reusing an existing checkpoint from saving a new one; work after the last saved position may repeat.
@@ -300,11 +302,17 @@ The conwnet candidates include numeric, pinyin, keyboard, English, and date patt
 # Preview the workflow using the current virtual environment
 ./venv/bin/python3 airjack.py --batch --dry-run
 
-# Resume the latest run, discover current APs, and enable ordered default/extended stages
-./venv/bin/python3 airjack.py --resume --batch -m 1 --candidate-profile cn --extended-wordlists --capture-tool tcpdump
+# Normal continuation: restore the latest run's settings and progress
+./venv/bin/python3 airjack.py --resume
 
-# Resume with the measured two-instance OpenCL setting and a fresh 24-hour window
-./venv/bin/python3 airjack.py --resume --batch -m 1 --candidate-profile cn --extended-wordlists --capture-tool tcpdump --hashcat-virtmulti 2 --run-hours 24 --rounds 0
+# Start a new run with two OpenCL instances; later resumes retain this setting
+./venv/bin/python3 airjack.py --batch --hashcat-virtmulti 2
+
+# Discover current APs beyond a previously saved explicit BSSID selection
+./venv/bin/python3 airjack.py --resume --batch
+
+# Override only the settings you want to change for this invocation
+./venv/bin/python3 airjack.py --resume --run-hours 12 --rounds 3
 
 # Resume an exact directory and keep its saved target scope
 ./venv/bin/python3 airjack.py --resume captures/<run-directory>
