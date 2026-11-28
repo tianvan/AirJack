@@ -1,0 +1,22 @@
+# SDD ledger — plan: docs/superpowers/plans/2026-11-28-recovery-workflows.md
+
+- Base: `96e24a8`, existing main checkout, clean tracked files; retain three unrelated untracked capture/debug artifacts.
+- Scope: readable recovery results, prove stop-after-hit, offline-only execution, selective recapture, and shared persistent progress.
+- Ruling: user explicitly selected continuing other APs during recapture; preserve current scope and other AP checkpoints.
+- Ruling: fresh attempt paths and a fresh per-attempt potfile retain old evidence and prevent old credentials from being treated as a new success.
+- Pre-flight: result reporting consumes scheduler statuses and per-AP exports; offline mode consumes exactly the same stage/input/checkpoint definitions; recapture replaces only selected artifact paths before scheduling.
+- Execution: inline in the established checkout. No actual capture, guessing, or reset of the user's run during implementation.
+- Task 1: reporting and read-only CLI observed RED then GREEN; seven focused tests passed, including the existing stop-after-recovery behavior and persisted resume.
+- Task 2: offline CLI and mode switching observed RED then GREEN; three tests passed in 3.247 seconds, covering both mode-switch directions with an actual fake executable/PTY, checkpoint value 73, saved capture-only configuration, and no Wi-Fi/sudo/tool dependencies.
+- Task 3: fresh attempt creation, potfile confinement and dry-run checks observed RED then implemented. Integration confirms only the selected AP is recaptured and another AP resumes its checkpoint. Corrected a test path comparison for macOS /var versus /private/var aliases; final verification remains.
+- Full regression: 97 tests passed in 22.633 seconds after fixing the old potfile test path spelling and adding a RED-to-GREEN recapture-from-capture-only regression.
+- Final self-review found a partial-hit boundary: a valid password written during a still-running multi-hash stage was not observed until that stage ended. A fake executable reproduced the missing early stop. The runner now notices a new password output, quits that AP search, then verifies/exports recovery after the process exits; remaining stages are cancelled by the shared scheduler. Focused regression observed RED then GREEN.
+- Independent review transport failed before producing findings with Encrypted function output content could not be decrypted or decoded. No independent verdict has been obtained.
+- Independent final review completed on the available gpt-6.1-sol model after the earlier transport failure. Two Important findings, no Critical or Minor findings. Both findings were independently reproduced before fixes.
+- Final fix: structurally valid snapshots with confined-path failures now raise instead of loading pre-recapture backup data. Corrupt JSON still recovers through the existing backup; both regressions passed.
+- Final fix: saved raw AP/channel captures are converted when usable hashes are absent regardless of capture status. Missing/failed converters skip that AP while other saved APs continue. Interrupted/listening and missing-converter regressions observed RED then GREEN.
+- Review fix verification: four focused tests passed; final full suite is running. Real radio and native Hashcat execution were outside this synthetic verification scope.
+- Final: both Important review findings fixed with reproducing regressions; no deferred Minor findings. Four focused review-fix tests passed.
+- Final verification: all 101 tests passed in 21.615 seconds with ./venv/bin/python3 -B -m unittest discover -s tests -p '*test.py' (exit 0; /tmp/airjack-recovery-final-tests.log).
+- Final interface previews: real saved-result query, offline dry-run and selective-recapture dry-run each exited 0. Saved capture, state, recovery and restore inventories/content fingerprints matched before and after. No actual AP reset/capture/guessing was performed.
+- Tasks 1–3 complete. Delivery is a local commit containing this implementation and record; no push.

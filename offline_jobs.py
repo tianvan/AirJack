@@ -123,7 +123,7 @@ def _bind_artifact_paths(document, directory):
         if not isinstance(result, dict):
             continue
         marker = str(result.get('bssid', '')).replace(':', '-').lower()
-        for name in ('capture_file', 'hashcat_file', 'recovered_file', 'channel_capture_file', 'conversion_log'):
+        for name in ('capture_file', 'hashcat_file', 'recovered_file', 'channel_capture_file', 'conversion_log', 'potfile'):
             if result.get(name):
                 result[name] = bind(result[name], marker)
         offline = result.get('offline', {})
@@ -143,18 +143,20 @@ def load_run_state(directory):
     for name in ('state.json', 'state.json.bak'):
         try:
             document = json.loads((directory / name).read_text(encoding='utf-8'))
-            if (not isinstance(document, dict) or document.get('schema_version') != STATE_VERSION
-                    or not isinstance(document.get('results'), list)
-                    or not isinstance(document.get('config', {}), dict)
-                    or not isinstance(document.get('progress', {}), dict)):
-                continue
-            document.setdefault('config', {})
-            document.setdefault('progress', {})
-            document['_loaded_from'] = name
-            document.setdefault('legacy', False)
-            return _bind_artifact_paths(document, directory)
-        except (OSError, ValueError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             continue
+        if (not isinstance(document, dict) or document.get('schema_version') != STATE_VERSION
+                or not isinstance(document.get('results'), list)
+                or not isinstance(document.get('config', {}), dict)
+                or not isinstance(document.get('progress', {}), dict)):
+            continue
+        document.setdefault('config', {})
+        document.setdefault('progress', {})
+        document['_loaded_from'] = name
+        document.setdefault('legacy', False)
+        # A readable current snapshot with unsafe paths is an error, not a
+        # reason to revive an older capture/password from the backup.
+        return _bind_artifact_paths(document, directory)
     try:
         summary = json.loads((directory / 'summary.json').read_text(encoding='utf-8'))
         if not isinstance(summary, dict) or not isinstance(summary.get('results'), list):
@@ -194,6 +196,43 @@ def resolve_resume_directory(parent, requested=None):
     if not candidates:
         raise ValueError(f'No recoverable run under {parent}; specify --resume DIR')
     return max(candidates)[2]
+
+
+def prepare_ap_recapture(directory, document, bssids, capture_name, hash_name):
+    """Prepare new AP attempts; the caller publishes the document under its run lock.
+
+    Old paths remain intact, so an interruption before the new state is
+    committed cannot leave the previous snapshot pointing at missing files.
+    """
+    root = Path(directory).resolve()
+    requested = list(dict.fromkeys(str(bssid).lower() for bssid in bssids))
+    by_bssid = {row.get('bssid', '').lower(): row for row in document['results']
+                if isinstance(row, dict)}
+    targets = []
+    for bssid in requested:
+        if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', bssid):
+            raise ValueError(f'Invalid recapture BSSID: {bssid}')
+        if bssid not in by_bssid:
+            raise ValueError(f'Recapture AP not found in this run: {bssid}')
+        folder = Path(confined_artifact_path(root, root / bssid.replace(':', '-')))
+        targets.append((bssid, by_bssid[bssid], folder))
+    capture_name, hash_name = Path(capture_name).name, Path(hash_name).name
+    if capture_name in ('', '.', '..') or hash_name in ('', '.', '..') or capture_name == hash_name:
+        raise ValueError('Capture and hash filenames must be distinct regular filenames')
+    attempts = []
+    for bssid, result, folder in targets:
+        folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        attempt = Path(tempfile.mkdtemp(prefix='recapture-', dir=folder))
+        atomic_json(attempt / 'previous-attempt.json', result, backup=False)
+        replacement = {key: result[key] for key in ('ssid', 'rssi', 'channel') if key in result}
+        replacement.update(bssid=bssid, status='pending',
+                           capture_file=str(attempt / capture_name),
+                           hashcat_file=str(attempt / hash_name),
+                           potfile=str(attempt / 'hashcat.potfile'))
+        result.clear()
+        result.update(replacement)
+        attempts.append((bssid, str(attempt)))
+    return attempts
 
 
 class RunDirectoryLock:
@@ -368,7 +407,8 @@ class CheckpointRunner:
 
     def run(self, command, stop_event=None, preempt_event=None, restore_file=None,
             resume=False, deadline=None, slice_seconds=None, rotate=None,
-            on_output=None, on_process=None, on_tick=None, on_launch=None):
+            on_output=None, on_process=None, on_tick=None, on_launch=None,
+            recovery_detected=None):
         command = list(command)
         stop_event = stop_event or threading.Event()
         if stop_event.is_set():
@@ -436,9 +476,16 @@ class CheckpointRunner:
             requested_at = None
             request_reason = None
             forced_stop = False
+            recovered = False
             tick_at = started
             while process.poll() is None:
                 now = time.monotonic()
+                if not recovered and recovery_detected is not None and recovery_detected():
+                    recovered = True
+                    request_reason = 'recovered'
+                    requested_at = now
+                    self.log.info('Password recovered; stopping the current AP search')
+                    os.write(master, b'q')
                 if requested_at is None:
                     if stop_event.is_set():
                         request_reason = 'interrupted'
@@ -466,6 +513,8 @@ class CheckpointRunner:
             code = process.wait()
             checkpoint = bool(restore_file and Path(restore_file).is_file()
                               and Path(restore_file).stat().st_size > 0)
+            if recovered:
+                return TaskOutcome('recovered', code)
             if code == 0:
                 return TaskOutcome('recovered', code)
             if code == 1:

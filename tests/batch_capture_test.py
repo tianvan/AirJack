@@ -25,6 +25,30 @@ THIRD_AP = "02:00:00:00:00:03"
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_results_query_reads_existing_recovery_without_tools_or_mutating_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / 'saved-run'
+            ap = run / FIRST_AP.replace(':', '-')
+            ap.mkdir(parents=True)
+            (ap / 'recovered.txt').write_text('FixturePass88\n')
+            (run / 'state.json').write_text(json.dumps({
+                'schema_version': 1, 'run_directory': str(run), 'config': {}, 'progress': {},
+                'results': [{'bssid': FIRST_AP, 'ssid': 'Saved Lab Wi-Fi',
+                             'status': 'captured', 'guess_status': 'recovered',
+                             'recovered_file': str(ap / 'recovered.txt')}]}))
+            before = {str(p.relative_to(run)): p.read_bytes() for p in run.rglob('*') if p.is_file()}
+            for selection in (['--results', str(run)], ['--results', '--output-dir', directory]):
+                with self.subTest(selection=selection):
+                    result = subprocess.run(
+                        [sys.executable, str(PROJECT_ROOT / 'airjack.py'), *selection,
+                         '--hashcat-path', '/nonexistent/hashcat', '--no-banner'],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for value in ('Saved Lab Wi-Fi', FIRST_AP, 'FixturePass88'):
+                        self.assertIn(value, result.stdout)
+            after = {str(p.relative_to(run)): p.read_bytes() for p in run.rglob('*') if p.is_file()}
+            self.assertEqual(after, before)
+
     def test_help_does_not_wait_for_virtualenv_confirmation(self):
         result = subprocess.run(
             [sys.executable, str(PROJECT_ROOT / "airjack.py"), "--help"],
@@ -984,7 +1008,8 @@ class BatchCaptureTests(unittest.TestCase):
             if "--show" in command:
                 self.assertIn(ap_hashes, command)
                 potfile = command[command.index("--potfile-path") + 1]
-                self.assertEqual(potfile, str(Path(self.directory.name) / "hashcat.potfile"))
+                self.assertEqual(Path(potfile).resolve(),
+                                 (Path(self.directory.name) / "hashcat.potfile").resolve())
                 outfile = Path(command[command.index("--outfile") + 1])
                 outfile.write_text("fixture-password\n")
             return subprocess.CompletedProcess(command, 0, "", "")
@@ -1137,6 +1162,29 @@ class BatchCaptureTests(unittest.TestCase):
         self.assertFalse(cracker._cleanup_allowed(result, True))
         result['offline']['stages']['phone']['status'] = 'exhausted'
         self.assertTrue(cracker._cleanup_allowed(result, True))
+
+    def test_recovery_is_announced_with_name_bssid_password_and_saved_as_a_readable_summary(self):
+        words = Path(self.directory.name) / 'words.txt'
+        words.write_text('FixturePass88\n')
+        cracker = self.cracker(['--batch', FIRST_AP, '-m', '1', '-w', str(words),
+                                '--output-dir', self.directory.name])
+        cracker.networks = [self.network(FIRST_AP)]
+        def recovered(command, **kwargs):
+            task = kwargs['task']
+            (Path(task.result['hashcat_file']).parent / 'recovered.txt').write_text('FixturePass88\n')
+            cracker.last_hashcat_outcome = airjack.TaskOutcome('recovered', 0)
+            return True
+        with patch.object(cracker, 'capture_networks', side_effect=lambda bssids, *a, **k:
+                          self.write_group_capture(cracker, bssids)), \
+                patch.object(cracker, '_run_hashcat', side_effect=recovered), \
+                self.assertLogs('airjack', level='INFO') as logs:
+            self.assertEqual(cracker.run_batch(), 0)
+        summaries = list(Path(self.directory.name).glob('*/recovered-summary.txt'))
+        self.assertEqual(len(summaries), 1)
+        for value in ('Lab WiFi', FIRST_AP, 'FixturePass88'):
+            self.assertIn(value, summaries[0].read_text())
+        self.assertTrue(any(all(value in message for value in ('Lab WiFi', FIRST_AP, 'FixturePass88'))
+                            for message in logs.output))
 
     def test_resume_uses_local_executable_selection_and_explicit_override(self):
         run = Path(self.directory.name) / 'untrusted'

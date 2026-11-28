@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import shutil
 import logging
 import sys
 import threading
@@ -91,6 +92,89 @@ class RunStateTests(unittest.TestCase):
             with offline_jobs.RunDirectoryLock(folder):
                 pass
         self.assertEqual(outside.read_text(), 'keep this content')
+
+    def test_recapture_creates_fresh_attempt_without_changing_old_files_or_other_aps(self):
+        self.assertTrue(hasattr(offline_jobs, 'prepare_ap_recapture'), 'Selective recapture is missing')
+        bssid = '02:00:00:00:00:01'
+        ap = self.root / bssid.replace(':', '-')
+        ap.mkdir()
+        for name, data in [('capture.pcap', b'old capture'), ('capture.hc22000', b'old hash'),
+                           ('recovered.txt', b'OldFixture88\n'), ('stage.restore', b'73')]:
+            (ap / name).write_bytes(data)
+        old = {'bssid': bssid, 'ssid': 'Lab Wi-Fi', 'status': 'captured', 'guess_status': 'recovered',
+               'capture_file': str(ap / 'capture.pcap'), 'hashcat_file': str(ap / 'capture.hc22000'),
+               'recovered_file': str(ap / 'recovered.txt'),
+               'offline': {'recovered': True}, 'channel_capture_file': str(ap / 'capture.pcap')}
+        other = {'bssid': '02:00:00:00:00:02', 'status': 'captured',
+                 'offline': {'stages': {'quick': {'status': 'interrupted', 'checkpoint_saved': True}}}}
+        document = {'schema_version': 1, 'run_directory': str(self.root),
+                    'config': {}, 'progress': {}, 'results': [dict(old), other]}
+        before_other = json.dumps(other, sort_keys=True)
+        offline_jobs.prepare_ap_recapture(self.root, document, [bssid], 'capture.pcap', 'capture.hc22000')
+        current = document['results'][0]
+        self.assertEqual(current['status'], 'pending')
+        self.assertNotIn('offline', current)
+        self.assertNotIn('guess_status', current)
+        self.assertNotIn('channel_capture_file', current)
+        attempt = Path(current['hashcat_file']).parent
+        self.assertNotEqual(attempt, ap)
+        self.assertEqual(attempt.parent, ap)
+        self.assertFalse(Path(current['hashcat_file']).exists())
+        self.assertFalse(Path(current['potfile']).exists())
+        self.assertEqual(Path(current['potfile']).parent, attempt)
+        self.assertEqual(json.loads((attempt / 'previous-attempt.json').read_text()), old)
+        self.assertEqual((ap / 'recovered.txt').read_text(), 'OldFixture88\n')
+        self.assertEqual((ap / 'capture.pcap').read_bytes(), b'old capture')
+        self.assertEqual((ap / 'stage.restore').read_text(), '73')
+        self.assertEqual(json.dumps(other, sort_keys=True), before_other)
+        offline_jobs.atomic_json(self.root / 'state.json', document)
+        copied = self.root.parent / (self.root.name + '-copy')
+        shutil.copytree(self.root, copied)
+        self.addCleanup(shutil.rmtree, copied)
+        loaded = offline_jobs.load_run_state(copied)['results'][0]
+        self.assertTrue(Path(loaded['hashcat_file']).is_relative_to(copied))
+        self.assertTrue(Path(loaded['potfile']).is_relative_to(copied))
+
+    def test_recapture_validates_all_targets_before_mutating_anything(self):
+        self.assertTrue(hasattr(offline_jobs, 'prepare_ap_recapture'), 'Selective recapture is missing')
+        document = {'results': [{'bssid': '02:00:00:00:00:01', 'status': 'captured'}]}
+        before = json.dumps(document, sort_keys=True)
+        with self.assertRaisesRegex(ValueError, 'not found'):
+            offline_jobs.prepare_ap_recapture(self.root, document,
+                ['02:00:00:00:00:01', '02:00:00:00:00:99'], 'capture.pcap', 'capture.hc22000')
+        self.assertEqual(json.dumps(document, sort_keys=True), before)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_saved_per_ap_potfile_cannot_escape_the_run(self):
+        offline_jobs.atomic_json(self.root / 'state.json', {
+            'schema_version': 1, 'run_directory': str(self.root), 'config': {}, 'progress': {},
+            'results': [{'bssid': '02:00:00:00:00:01', 'status': 'captured',
+                         'potfile': str(self.root.parent / 'outside.potfile')}]})
+        with self.assertRaises(ValueError):
+            offline_jobs.load_run_state(self.root)
+
+    def test_rejected_current_attempt_does_not_fall_back_to_old_recovered_state(self):
+        bssid = '02:00:00:00:00:01'
+        ap = self.root / bssid.replace(':', '-')
+        ap.mkdir()
+        old = {'schema_version': 1, 'run_directory': str(self.root),
+               'config': {}, 'progress': {}, 'results': [
+                   {'bssid': bssid, 'status': 'captured', 'guess_status': 'recovered',
+                    'hashcat_file': str(ap / 'old.hc22000')}]}
+        offline_jobs.atomic_json(self.root / 'state.json', old)
+        attempt = ap / 'new-attempt'
+        attempt.mkdir()
+        outside = self.root.parent / (self.root.name + '-outside.potfile')
+        outside.write_text('must not read this')
+        self.addCleanup(outside.unlink)
+        (attempt / 'hashcat.potfile').symlink_to(outside)
+        fresh = dict(old, results=[{'bssid': bssid, 'status': 'pending',
+                                   'hashcat_file': str(attempt / 'capture.hc22000'),
+                                   'potfile': str(attempt / 'hashcat.potfile')}])
+        offline_jobs.atomic_json(self.root / 'state.json', fresh)
+        with self.assertRaises(ValueError):
+            offline_jobs.load_run_state(self.root)
+        self.assertEqual(outside.read_text(), 'must not read this')
 
 
 class SchedulerTests(unittest.TestCase):
@@ -297,6 +381,34 @@ class ProfileSchedulerTests(unittest.TestCase):
             self.results, execute, self.profile_stages, profile_id='fixture-cn-v1',
             tool_fingerprint='fixture-hashcat-8', deadline=kwargs.pop('deadline', time.monotonic() + 5),
             logger=logging.getLogger('profile-test'), **kwargs)
+
+    def test_recovery_stops_all_remaining_stages_and_stays_stopped_after_persisted_resume(self):
+        first, second = self.result('01'), self.result('02')
+        calls = []
+        def execute(task, *args):
+            calls.append((task.result['bssid'], task.stage.ordinal))
+            return offline_jobs.TaskOutcome('recovered', 0) if task.result is first and task.stage.ordinal == 4 \
+                else offline_jobs.TaskOutcome('exhausted', 1)
+        initial = self.profile_scheduler(execute)
+        initial.submit(first)
+        initial.submit(second)
+        initial.start()
+        self.finish(initial)
+        self.assertEqual([ordinal for bssid, ordinal in calls if bssid == first['bssid']], [1, 4])
+        self.assertEqual([ordinal for bssid, ordinal in calls if bssid == second['bssid']],
+                         [1, 4, 5, 6, 7, 9, 10])
+        offline_jobs.atomic_json(self.root / 'state.json', {
+            'schema_version': 1, 'run_directory': str(self.root), 'results': self.results,
+            'config': {}, 'progress': {}})
+        self.results = offline_jobs.load_run_state(self.root)['results']
+        calls.clear()
+        resumed = self.profile_scheduler(execute)
+        for result in self.results:
+            resumed.submit(result)
+        resumed.start()
+        self.finish(resumed)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.results[0]['guess_status'], 'recovered')
 
     def test_profile_all_defaults_precede_extensions_and_factory_skips(self):
         first, second = self.result('01'), self.result('02')

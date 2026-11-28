@@ -173,6 +173,9 @@ Cracking Options:
                         Explicit verified factory format for one AP
   --reset-offline-progress
                         Restart cn stages once, keeping captures and recovered results
+  --results [DIR]       Show saved Wi-Fi names, AP BSSIDs and passwords (read-only)
+  --offline             Run saved offline work without scanning or capturing
+  --recapture BSSID      Start a fresh attempt for one AP while other APs continue
   --fallback-slice SECONDS
                         Rotation interval for equal-priority tasks (default: 300)
   --hashcat-virtmulti COUNT
@@ -271,6 +274,12 @@ Executable paths come from local configuration, tool discovery, or explicit comm
 
 The main program runs as the current user. It authenticates with `sudo` once before scanning and renews the terminal's cached credentials every 30 seconds until reconnection and cleanup finish. Batch mode automatically reconnects to the original Wi-Fi and uses separate directories for each run and BSSID. Each run saves `summary.json`, captured files, a hashcat potfile, and `recovered.txt` when a password is recovered. Ordinary sudo credential caching must be enabled for renewal to work.
 
+Successful recovery immediately ends that AP's remaining default and extended tasks, including after resume. A new password written during a still-running stage also stops that AP's current search, so partial recovery does not wait for the whole dictionary to exhaust. A prominent result block shows the Wi-Fi name, BSSID and password. The run also keeps a readable `recovered-summary.txt`, readable only by its owner. `--results [DIR]` displays the current saved recoveries at any time, including while a run is active and for older runs without that text summary. It performs a read-only query without starting capture or Hashcat. Password spaces are preserved, and Hashcat's hex-encoded output is decoded for display; control characters are escaped.
+
+`--offline` processes saved hashes with the same candidate stages, state and restore files used during capture. It selects the latest run when `--resume DIR` is omitted. It does not request sudo/location access or scan the Wi-Fi interface, and it does not require a capture backend. Hashes may be regenerated from saved captures, including interrupted captures, if the converter is available; APs without usable saved input are skipped. Ctrl+C, SIGTERM and terminal hangup save progress through the same checkpoint runner. Resume with or without `--offline` to switch modes; completed work and candidate year remain unchanged. The run lock prevents two writers/Hashcat instances from using the same run simultaneously; result queries remain available.
+
+When a saved AP's password changes, `--recapture BSSID` starts a fresh attempt for that AP while continuing other APs in the current scope. Repeat the flag for multiple APs. The selected AP gets new capture, restore and password-cache paths; previous files and an AP-state copy remain in its attempt history. Other APs keep their completion records and checkpoints. Results show current attempts, so a previous password is not reported as the new attempt's success. Invalid paths in a readable current snapshot are reported instead of restoring an older password attempt. `--recapture` implies the latest run when `--resume` is omitted, cannot be combined with `--offline`, and is not saved as a repeating setting. Use it only when a new capture is intended.
+
 The downloaded default dictionary is `wordlists/wpa-dictionary.txt`, containing 11,310,310 unique candidates with lengths from 8 through 63 bytes (121,778,612 bytes on disk). In priority order, it merges all nine wordlists from [conwnet/wpa-dictionary](https://github.com/conwnet/wpa-dictionary/tree/a7c1344b6726b484fc5f851d9847f3395f4ad075), all three [SecLists/WiFi-WPA wordlists](https://github.com/danielmiessler/SecLists/tree/01bd31a91d11025e37c776b01edfe61c58dba784/Passwords/WiFi-WPA), and the WPA-length-filtered [SecLists RockYou list](https://github.com/danielmiessler/SecLists/blob/fcde9140df969b1e4d7bb056122646dace4ed4cc/Passwords/Leaked-Databases/rockyou.txt.tar.gz). Duplicates across all sources are retained only at their first occurrence, preserving candidate bytes, case, spaces, and source order. Pinned source commits, per-file counts, unique additions, and checksums are recorded in `wordlists/wpa-dictionary-source.json`. The original conwnet and filtered RockYou inputs remain available locally as `wordlists/conwnet-wpa.txt` and `wordlists/rockyou-wpa.txt`.
 
 The conwnet candidates include numeric, pinyin, keyboard, English, and date patterns. The repository has Chinese documentation but no published mainland-China sample hit-rate comparison; the combined list's larger size does not guarantee a match.
@@ -299,6 +308,18 @@ The conwnet candidates include numeric, pinyin, keyboard, English, and date patt
 
 # Resume an exact directory and keep its saved target scope
 ./venv/bin/python3 airjack.py --resume captures/<run-directory>
+
+# View recovered Wi-Fi names, APs and passwords without searching logs
+./venv/bin/python3 airjack.py --results
+
+# Continue only saved offline work; no scanning or capture
+./venv/bin/python3 airjack.py --offline --resume
+
+# Switch back to capture with the same saved progress
+./venv/bin/python3 airjack.py --resume
+
+# Password changed: recapture one saved AP, continuing other APs (example BSSID)
+./venv/bin/python3 airjack.py --resume --recapture 02:00:00:00:00:01
 
 # Capture and run only default stages 1-6, preserving any existing extended checkpoints
 ./venv/bin/python3 airjack.py --batch --no-extended-wordlists
